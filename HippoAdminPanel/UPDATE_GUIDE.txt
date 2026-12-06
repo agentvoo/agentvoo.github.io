@@ -1,16 +1,18 @@
-HIPPO ADMIN PANEL - UPDATE v6 (new design)
-==========================================
+HIPPO ADMIN PANEL - UPDATE v7 (minimal design)
+==============================================
 
 WHAT IS NEW
-- A completely new look: dark neon glass design, animated background, glowing charts.
-- Everything is in English.
-- Player names fixed everywhere: Analytics (Playing now, Live activity, Top players,
-  including the "Today" tab and the CSV export) and the Live Board.
-  Names are shared across the whole panel, cleaned of game colour tags like <color=...>,
-  and looked up automatically when a row has no name.
-- Live Board: new "Playing now" card - everyone online right now, by name, with level,
-  country and the river they are racing on. Updates in real time.
-- Live Board "Just now" feed now shows names and levels.
+- New calm, minimal design: neutral greys with one soft gold accent. No loud colours.
+- Game versions fixed:
+  * "Game versions today" (Live Board and Analytics) now counts the version each player
+    runs RIGHT NOW. Before, it used the version from the player's first report of the day,
+    so anyone who updated later that day still showed the old version.
+  * The latest version is marked, and the Live Board shows how many players are still
+    on an older one.
+  * Player page: the version shows "latest" or "older (latest vX)", compared with the
+    "Latest version" you set in Game Settings. Keep that field up to date.
+- Player names correct everywhere (Analytics, Top players incl. Today, Live Board).
+- Everything in English.
 
 HOW TO UPDATE (GitHub Pages)
 1. Open your admin panel repository on GitHub.
@@ -18,8 +20,6 @@ HOW TO UPDATE (GitHub Pages)
      index.html
      style.css
      js/app.js
-   (js/firebase.js and the assets folder are unchanged - re-uploading them is fine.)
-3. Commit. Wait 1-2 minutes, then open the panel and press Ctrl+Shift+R (Cmd+Shift+R on Mac)
-   to load the new version.
+3. Commit. Wait 1-2 minutes, open the panel and press Cmd+Shift+R (Ctrl+Shift+R on Windows).
 
 firestore.rules is NOT changed. Never upload firestore.rules to GitHub.

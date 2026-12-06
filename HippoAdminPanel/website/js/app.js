@@ -125,6 +125,27 @@ const avatar = (name, photo) => { const src = pic(photo); return src ? h('img.av
 const col = name => fb.collection(db, name);
 const ref = (...path) => fb.doc(db, ...path);
 
+// ---------------------------------------------------------------- game versions
+// Each player's CURRENT version is in stats_players.version (updated with every report), so "versions today" counts the
+// players who reported today by the version they run now. The day's dims only remember the version of the first report
+// of the day, which stays old for anyone who updated later that day.
+const verParts = v => String(v || '').split(/[^0-9]+/).filter(Boolean).map(Number);
+const verCmp = (a, b) => { const x = verParts(a), y = verParts(b); for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return d; } return 0; };
+let appConfigP = null;
+const appConfig = () => appConfigP || (appConfigP = fb.getDoc(ref('config', 'app')).then(s => (s.exists() ? s.data() : {})).catch(() => ({})));
+/** Listens to today's players and calls back with [{v, n}] newest version first, and the newest version known. */
+function watchVersions(listen, next) {
+  let latestSet = '';
+  appConfig().then(c => { latestSet = String(c.latestVersion || ''); });
+  return listen(fb.query(col('stats_players'), fb.where('lastDay', '==', Number(dayKey())), fb.limit(5000)), snap => {
+    const by = new Map();
+    snap.docs.forEach(d => { const v = String(d.data().version || '').trim() || '?'; by.set(v, (by.get(v) || 0) + 1); });
+    const rows = [...by].map(([v, n]) => ({ v, n })).sort((a, b) => verCmp(b.v, a.v));
+    const newest = [latestSet, ...rows.map(r => r.v)].filter(v => v && v !== '?').sort((a, b) => verCmp(b, a))[0] || '';
+    next(rows, newest, snap.size);
+  });
+}
+
 // ---------------------------------------------------------------- NameBook: every player's name, from any source, shared by all pages
 // stats_days rows carry no name and new stats rows can arrive before the game writes one, so a row never waits on its own
 // doc: the name comes from whatever already saw that player (users, stats_players, presence), else one batched lookup.
@@ -299,7 +320,7 @@ async function dashboard(v, live, onLeave) {
       count(col('wow_rivers')), count(col('mail')), count(col('wow_reports')), count(col('photo_reports')), count(fb.query(col('users'), fb.where('seen', '>=', String(nowS - 100)))), count(fb.query(col('support'), fb.where('status', '==', 'open')))]);
     if (!live()) return;
     stats.replaceChildren(stat(onlineNow, 'Online now', 'analytics', 'var(--green)'), stat(pending, 'Forms waiting', 'forms', 'var(--gold)', pending > 0), stat(openSupport, 'Support waiting', 'support', 'var(--blue)', openSupport > 0), stat(players_, 'Players', 'players', 'var(--blue)'), stat(creators, 'Creators', 'creators', 'var(--pink)'), stat(partners, 'Partners', 'partners', 'var(--gold)'),
-      stat(rivers_, 'Creator rivers', 'rivers', '#22e6ff'), stat(mails, 'Mails sent', 'history', 'var(--green)'), stat((rr || 0) + (pr || 0), 'Reports', 'reports', 'var(--red)', (rr || 0) + (pr || 0) > 0));
+      stat(rivers_, 'Creator rivers', 'rivers', '#a8a29e'), stat(mails, 'Mails sent', 'history', 'var(--green)'), stat((rr || 0) + (pr || 0), 'Reports', 'reports', 'var(--red)', (rr || 0) + (pr || 0) > 0));
   }
   const stops = [];
   stops.push(fb.onSnapshot(fb.query(col('wow_apply'), fb.where('status', '==', 'pending'), fb.limit(5)), snap => {
@@ -543,8 +564,10 @@ async function players(v, live, onLeave) {
       if (!live()) return;
       if (!snap.exists()) { statsBox.replaceChildren(h('p.faint', {}, 'No game stats from this player yet (older game version).')); return; }
       const x = snap.data();
+      const verTag = h('span.tag', {}, '...');
+      appConfig().then(c => { const l = c.latestVersion; if (!x.version || !l) verTag.remove(); else if (verCmp(x.version, l) >= 0) { verTag.className = 'tag g'; verTag.textContent = 'latest'; } else { verTag.className = 'tag y'; verTag.textContent = `older (latest v${l})`; } });
       statsBox.replaceChildren(stat('Country', `${flag(x.country)} ${countryName(x.country)}`), stat('Time played', hours(x.seconds)), stat('Races', num(x.races || 0)), stat('Sessions', num(x.sessions || 0)),
-        stat('Ads seen', `${num(x.ads || 0)} (R ${num(x.rewarded || 0)} · I ${num(x.interstitial || 0)} · B ${num(x.banner || 0)} · N ${num(x.native || 0)})`), stat('Game version', x.version ? `v${x.version}` : '-'),
+        stat('Ads seen', `${num(x.ads || 0)} (R ${num(x.rewarded || 0)} · I ${num(x.interstitial || 0)} · B ${num(x.banner || 0)} · N ${num(x.native || 0)})`), stat('Game version', x.version ? h('span', {}, `v${x.version}`, x.build ? h('span.faint', {}, ` (build ${x.build})`) : null, ' ', verTag) : '-'),
         stat('First day', x.firstDay ? dayLabel(String(x.firstDay)) : '-'), stat('Last report', seenText(x.lastAt)));
     }, console.warn));
     const tick = setInterval(drawLiveFields, 5000); stopView.push(() => clearInterval(tick));
@@ -662,7 +685,7 @@ async function settings(v, live) {
     if (l && !/^\d+(\.\d+)*$/.test(l)) return toast('Write the version like 1.50', true);
     if (m !== (app.minVersion || '') && m) { if (!await ask({ title: 'Force an update?', body: `Players with a version older than ${m} will NOT be able to play until they update.\n\nFirst make sure ${m} is live on Google Play.`, yes: 'Force update', danger: true, word: 'UPDATE' })) return; }
     const data = { minVersion: m, latestVersion: l, feature1: f[0].value.trim(), feature2: f[1].value.trim(), feature3: f[2].value.trim() };
-    await fb.setDoc(ref('config', 'app'), data, { merge: true }); Object.assign(app, data); await logDo('Update settings saved', `min ${m || 'none'}, latest ${l || '-'}`); toast('Saved');
+    await fb.setDoc(ref('config', 'app'), data, { merge: true }); Object.assign(app, data); appConfigP = null; await logDo('Update settings saved', `min ${m || 'none'}, latest ${l || '-'}`); toast('Saved');
   });
   const saveSeason = act(async () => {
     const d = new Date(start.value); if (isNaN(d)) return toast('Pick a date.', true);
@@ -892,7 +915,7 @@ async function analytics(v, live, onLeave) {
   // ---------------------------------------------------------------- the totals (counted and summed on the server)
   const tile = (label, c) => { const b = h('b', {}, '-'), small = h('small', {}, ''); return { b, small, el: h('div.stat.flat', { style: `--c:${c}` }, b, h('span', {}, label), small) }; };
   const liveTile = tile('Live now', 'var(--green)'), T = {
-    today: tile('Played today', 'var(--blue)'), month: tile('Played this month', 'var(--pink)'), fresh: tile('New today', '#22e6ff'), users: tile('Total players', 'var(--gold)'),
+    today: tile('Played today', 'var(--blue)'), month: tile('Played this month', 'var(--pink)'), fresh: tile('New today', '#a8a29e'), users: tile('Total players', 'var(--gold)'),
     avg: tile('Avg time today', 'var(--gold)'), races: tile('Races today', 'var(--blue)'), ads: tile('Ads today', 'var(--green)'), hours: tile('Hours today (all players)', 'var(--pink)'),
     allHours: tile('Hours all time (all players)', 'var(--pink)'),
   };
@@ -1095,10 +1118,8 @@ async function analytics(v, live, onLeave) {
       h('div.tabs', { style: 'margin:0' }, [['today', 'Today'], ['month', 'This month'], ['all', 'All time']].map(([k, l]) => h('button.tab', { class: geoTab === k ? 'on' : '', onclick: () => { geoTab = k; watchGeo(); } }, l))),
       geoRows.length ? h('div.meters', {}, geoRows.slice(0, 20).map(r => h('div.meter', {}, h('span.mflag', { 'aria-hidden': 'true' }, flag(r.c)), h('span.mname', {}, countryName(r.c)), h('span.track', {}, h('i', { style: `width:${Math.max(r.n / big * 100, 2)}%` })), h('b.mono', {}, num(r.n)), h('span.faint.mono.pct', {}, `${Math.round(r.n / sum * 100)}%`)))) : empty('No data yet.'));
   }
-  listen(fb.query(col(`stats_days/${dayKey()}/dims`), fb.limit(300)), snap => {
-    versions = snap.docs.filter(d => d.id.startsWith('v_')).map(d => ({ v: d.id.slice(2), n: d.data().n || 0 })).sort((a, b) => b.n - a.n);
-    drawHealth();
-  });
+  let newestVer = '';
+  watchVersions(listen, (rows, newest) => { versions = rows; newestVer = newest; drawHealth(); });
 
   // ---------------------------------------------------------------- players coming back (changes slowly: every 5 minutes)
   let back = { d1: null, d7: null };
@@ -1116,7 +1137,7 @@ async function analytics(v, live, onLeave) {
   function drawHealth() {
     health.replaceChildren(h('h2', {}, 'Players coming back'), h('div.fields', { style: 'grid-template-columns:1fr 1fr' },
       h('div.mini-stat', {}, h('b', {}, back.d1 === null ? '-' : `${back.d1}%`), h('span', {}, 'Day 1'), h('small', {}, 'new players from yesterday who came back today')), h('div.mini-stat', {}, h('b', {}, back.d7 === null ? '-' : `${back.d7}%`), h('span', {}, 'Day 7'), h('small', {}, 'new players from 7 days ago who came back today'))),
-      h('div.lab', {}, 'Game versions today (live)'), versions.length ? h('div.chips', {}, versions.slice(0, 8).map(x => h('span.tag.p', {}, `v${x.v}: ${num(x.n)}`))) : h('p.faint', {}, 'No data yet.'));
+      h('div.lab', {}, 'Game versions of today\'s players (live, the version they run now)'), versions.length ? h('div.chips', {}, versions.slice(0, 8).map(x => h('span.tag', { class: x.v === newestVer ? 'g' : '' }, `v${x.v}${x.v === newestVer ? ' (latest)' : ''}: ${num(x.n)}`))) : h('p.faint', {}, 'No data yet.'));
   }
 
   // ---------------------------------------------------------------- start everything
@@ -1175,7 +1196,7 @@ function areaChart(points, colors, minutes) {
   const last = points[points.length - 1];
   return svg('svg', { viewBox: `0 0 ${W} ${H}`, class: 'chartsvg', role: 'img', 'aria-label': `Online players: ${tot(last)} now` }, grid, ticks,
     svg('path', { d: path(() => 0, p => p.a), fill: colors[0], 'fill-opacity': 0.55 }), svg('path', { d: path(p => p.a, p => p.a + p.b), fill: colors[1], 'fill-opacity': 0.4 }),
-    svg('path', { d: path(p => p.a + p.b, tot), fill: colors[2] || '#a26bff', 'fill-opacity': 0.45 }),
+    svg('path', { d: path(p => p.a + p.b, tot), fill: colors[2] || '#44444b', 'fill-opacity': 0.45 }),
     svg('path', { d: line(tot), fill: 'none', stroke: '#fff', 'stroke-width': 2, 'stroke-linejoin': 'round' }),
     svg('circle', { cx: x(last.t), cy: y(tot(last)), r: 5, class: 'nowdot' }));
 }
@@ -1185,7 +1206,7 @@ function donut(parts, middle, sub) {
   const total = parts.reduce((s, p) => s + p.value, 0), r = 70, c = 2 * Math.PI * r;
   let at = 0;
   const rings = total ? parts.filter(p => p.value > 0).map(p => { const len = p.value / total * c, seg = svg('circle', { cx: 90, cy: 90, r, fill: 'none', stroke: p.color, 'stroke-width': 26, 'stroke-dasharray': `${Math.max(len - 2, 0.5)} ${c}`, 'stroke-dashoffset': -at, transform: 'rotate(-90 90 90)' }); at += len; return seg; })
-    : [svg('circle', { cx: 90, cy: 90, r, fill: 'none', stroke: '#26243d', 'stroke-width': 26 })];
+    : [svg('circle', { cx: 90, cy: 90, r, fill: 'none', stroke: '#232327', 'stroke-width': 26 })];
   return h('div.donutwrap', {}, svg('svg', { viewBox: '0 0 180 180', class: 'donut', role: 'img', 'aria-label': parts.map(p => `${p.label} ${p.value}`).join(', ') }, rings,
     svg('text', { x: 90, y: 92, 'text-anchor': 'middle', class: 'dbig' }, middle), svg('text', { x: 90, y: 114, 'text-anchor': 'middle', class: 'dsmall' }, sub || '')),
   h('div.dlegend', {}, parts.map(p => h('div', {}, h('i', { style: `background:${p.color}` }), h('span', {}, p.label), h('b.mono', {}, num(p.value)), h('small', {}, total ? `${Math.round(p.value / total * 100)}%` : '')))));
@@ -1239,16 +1260,16 @@ async function liveBoard(v, live, onLeave) {
   // the cards
   const card = (cls, title, why) => { const body = h('div.cbody'); const el = h(`div.card.lcard${cls ? `.${cls}` : ''}`, {}, h('div.ctitle', {}, h('h2', {}, title), why ? h('p.why', {}, why) : null), body); return { el, body }; };
   const heroNum = h('b.heronum', { 'data-v': 0 }, '0'), heroSub = h('div.herosub', {}, '');
-  const hero = card('hero', 'Players online now', 'The higher the line, the more players in the game. Green = racing, blue = home screen, purple = earlier minutes from the game\'s own data (while this board was closed).');
+  const hero = card('hero', 'Players online now', 'The higher the line, the more players in the game. Light = racing, grey = home screen, dark = earlier minutes from the game\'s own data (while this board was closed).');
   hero.el.insertBefore(h('div.herotop', {}, heroNum, heroSub), hero.body);
   const doing = card('', 'What they are doing', 'Of the players online, how many are racing and how many are in the menus.');
   const counters = h('div.counters');
-  const perMin = card('wide', 'Minute by minute', 'Each bar is one minute. Blue = races started, gold = ads watched. The graph survives a refresh.');
+  const perMin = card('wide', 'Minute by minute', 'Each bar is one minute. Grey = races started, gold = ads watched. The graph survives a refresh.');
   const rivers = card('', 'Rivers being raced', 'Which river each racing player is on right now.');
   const levels = card('', 'Levels online', 'The levels of the players online now: newcomers (1-10) or veterans.');
   const ads = card('', 'Ads today, by type', 'Rewarded and Interstitial ads earn the most.');
   const countries = card('', 'Where they play from', 'The countries of today\'s players.');
-  const versions = card('', 'Game versions today', 'How many players run each version. If many are on an old one, send an update notification.');
+  const versions = card('', 'Game versions today', 'The version each of today\'s players runs right now. If many are on an old one, send an update notification.');
   const ticker = card('wide', 'Just now', 'Every report from the game, newest first.');
   const nowCard = card('wide', 'Playing now', 'Everyone in the game this minute, by name. Racing players first. Tap a name to open the player.');
   const played = card('wide.played', 'Total time played by all players', 'Every player\'s time added up: one plays 1 hour, another 2, the total is 3 hours. It ticks every second.');
@@ -1313,13 +1334,13 @@ async function liveBoard(v, live, onLeave) {
     heroSub.replaceChildren(h('span.tag.g', {}, `${num(racing.length)} racing`), h('span.tag.b', {}, `${num(home)} home`), h('span.faint', {}, pts.length > 1 ? `Peak in the last ${windowMin === 30 ? '30 min' : '2 hours'}: ${num(peak)}` : ''));
     // with no history yet, zoom to what there is; with the game's history, the whole window
     const span = server.size ? windowMin : pts.length ? Math.min(windowMin, Math.max(2, Math.ceil((Date.now() - pts[0].t) / 60000))) : 2;
-    hero.body.replaceChildren(windowTabs(), areaChart(pts, ['#3dff9a', '#38bdff', '#a26bff'], span), legend([['#3dff9a', 'Racing'], ['#38bdff', 'Home screen'], ['#a26bff', 'Earlier (game minute data)']]));
-    doing.body.replaceChildren(donut([{ label: 'Racing', value: racing.length, color: '#3dff9a' }, { label: 'Home screen', value: home, color: '#38bdff' }], num(l.length), 'online'));
+    hero.body.replaceChildren(windowTabs(), areaChart(pts, ['#e7e5e4', '#8b8b93', '#44444b'], span), legend([['#e7e5e4', 'Racing'], ['#8b8b93', 'Home screen'], ['#44444b', 'Earlier (game minute data)']]));
+    doing.body.replaceChildren(donut([{ label: 'Racing', value: racing.length, color: '#e7e5e4' }, { label: 'Home screen', value: home, color: '#8b8b93' }], num(l.length), 'online'));
     const byRiver = {}; racing.forEach(u => { const r = u.river || 'Unknown'; byRiver[r] = (byRiver[r] || 0) + 1; });
-    rivers.body.replaceChildren(hbars(Object.entries(byRiver).map(([label, value]) => ({ label, value })).sort((a, b) => b.value - a.value).slice(0, 8), '#3dff9a', 'Nobody is racing right now.'));
-    const bands = [['1-10', 1, 10, '#22e6ff'], ['11-20', 11, 20, '#38bdff'], ['21-40', 21, 40, '#a26bff'], ['41-60', 41, 60, '#ff4fd8'], ['61-100', 61, 100, '#ffd23f']];
+    rivers.body.replaceChildren(hbars(Object.entries(byRiver).map(([label, value]) => ({ label, value })).sort((a, b) => b.value - a.value).slice(0, 8), '#e7e5e4', 'Nobody is racing right now.'));
+    const bands = [['1-10', 1, 10, '#52525b'], ['11-20', 11, 20, '#71717a'], ['21-40', 21, 40, '#a1a1aa'], ['41-60', 41, 60, '#d4d4d8'], ['61-100', 61, 100, '#d6b47a']];
     drawNow(l);
-    levels.body.replaceChildren(l.length ? hbars(bands.map(([label, lo, hi, color]) => ({ label: `Lv ${label}`, value: l.filter(u => { const x = Number(u.level) || 1; return x >= lo && x <= hi; }).length, color })), '#a26bff', '') : empty('Nobody is online right now.'));
+    levels.body.replaceChildren(l.length ? hbars(bands.map(([label, lo, hi, color]) => ({ label: `Lv ${label}`, value: l.filter(u => { const x = Number(u.level) || 1; return x >= lo && x <= hi; }).length, color })), '#44444b', '') : empty('Nobody is online right now.'));
   }
 
   function drawNow(l = liveList()) {
@@ -1337,7 +1358,7 @@ async function liveBoard(v, live, onLeave) {
   // ---------------------------------------------------------------- today's totals, with the hours ticking for everyone online
   const C = {};
   const counter = (key, label, color, sub) => { const b = h('b.cnum.mono', { 'data-v': 0 }, '0'), s = h('small', {}, sub || ''), bar = h('i'); C[key] = { b, s, bar }; return h('div.counter', { style: `--c:${color}` }, h('span.clabel', {}, label), b, h('div.vs', {}, h('span.vstrack', {}, bar), s)); };
-  counters.replaceChildren(counter('hours', 'Played today (all players)', 'var(--pink)'), counter('players', 'Players today', 'var(--blue)'), counter('races', 'Races today', '#22e6ff'), counter('ads', 'Ads watched today', 'var(--gold)'), counter('fresh', 'New players today', 'var(--green)'));
+  counters.replaceChildren(counter('hours', 'Played today (all players)', 'var(--pink)'), counter('players', 'Players today', 'var(--blue)'), counter('races', 'Races today', '#a8a29e'), counter('ads', 'Ads watched today', 'var(--gold)'), counter('fresh', 'New players today', 'var(--green)'));
   let today = { ...EMPTY_DAY }, yesterday = null, shownSeconds = savedPlayed, busy = false, again = false, lastRead = 0, soon = null, firstTotals = true;
   async function readTotals() {
     if (busy) { again = true; return; }
@@ -1357,7 +1378,7 @@ async function liveBoard(v, live, onLeave) {
       }
       tickHours(); drawTotals();
       if (playDays.length) { playDays[playDays.length - 1].t = t; drawPlayed(); }
-      ads.body.replaceChildren(donut([{ label: 'Rewarded', value: t.rewarded, color: '#3dff9a' }, { label: 'Interstitial', value: t.interstitial, color: '#ffd23f' }, { label: 'Banner', value: t.banner, color: '#38bdff' }, { label: 'Native', value: t.native, color: '#ff4fd8' }], num(adsOf(t)), 'ads today'));
+      ads.body.replaceChildren(donut([{ label: 'Rewarded', value: t.rewarded, color: '#e7e5e4' }, { label: 'Interstitial', value: t.interstitial, color: '#d6b47a' }, { label: 'Banner', value: t.banner, color: '#8b8b93' }, { label: 'Native', value: t.native, color: '#5c5c64' }], num(adsOf(t)), 'ads today'));
     } catch (e) { console.warn(e); } finally { busy = false; if (again) { again = false; setTimeout(readTotals, 3000); } }
   }
   const totalsChanged = () => { if (!soon) soon = setTimeout(() => { soon = null; if (live()) readTotals(); }, Math.max(1500, 8000 - (Date.now() - lastRead))); };
@@ -1394,7 +1415,7 @@ async function liveBoard(v, live, onLeave) {
         h('div.mini.best', {}, h('span', {}, 'Busiest day'), nBest, nBestSub))),
     h('div.row.between', {}, h('h3', { style: 'margin:0' }, 'Day by day'), rangeTabs),
     chartBox,
-    legend([['#ffd23f', 'Busiest day'], ['#3dff9a', 'Today (live)'], ['#ff4fd8', 'Other days']]),
+    legend([['#d6b47a', 'Busiest day'], ['#e7e5e4', 'Today (live)'], ['#5c5c64', 'Other days']]),
     h('details.datatable', { open: true }, h('summary', {}, 'List by date'), h('div.row', { style: 'margin:8px 0' }, sortTabs), listScroll));
   async function readPlayDays() {
     const keys = Array.from({ length: 30 }, (_, i) => dayKey(29 - i));   // finished days come from this browser's cache after the first time
@@ -1416,7 +1437,7 @@ async function liveBoard(v, live, onLeave) {
       const v = val(d), best = i === bestAt, today_ = d.key === dayKey(), bw = slot * 0.7, x0 = L + i * slot + slot * 0.15;
       const label = new Date(Date.UTC(+d.key.slice(0, 4), +d.key.slice(4, 6) - 1, +d.key.slice(6))).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', timeZone: 'UTC' });
       return svg('g', {}, svg('title', {}, `${dateText(d.key)}: ${hours(Math.round(v * 3600))} · ${num(d.t.players)} players`),
-        v > 0 ? svg('rect', { x: x0, y: y(v), width: bw, height: H - B - y(v), rx: 3, fill: best ? '#ffd23f' : today_ ? '#3dff9a' : '#ff4fd8', 'fill-opacity': best || today_ ? 1 : 0.75 }) : null,
+        v > 0 ? svg('rect', { x: x0, y: y(v), width: bw, height: H - B - y(v), rx: 3, fill: best ? '#d6b47a' : today_ ? '#e7e5e4' : '#5c5c64', 'fill-opacity': best || today_ ? 1 : 0.75 }) : null,
         best || (n <= 7 && v > 0) ? svg('text', { x: x0 + bw / 2, y: y(v) - 6, 'text-anchor': 'middle', class: best ? 'bestlbl' : '' }, `${hrs(v * 3600)}h`) : null,
         best || n <= 7 || (i % 3 === (n - 1) % 3 && Math.abs(i - bestAt) > 1) ? svg('text', { x: x0 + bw / 2, y: H - B + 15, 'text-anchor': 'middle', class: best ? 'bestlbl' : '' }, today_ ? 'Today' : label) : null);
     });
@@ -1494,8 +1515,8 @@ async function liveBoard(v, live, onLeave) {
     const buckets = Array.from({ length: n }, (_, i) => { const m = nowM - (n - 1 - i) * 60000, k = server.get(m) || minutes.get(m) || { races: 0, ads: 0 }; return { label: i === n - 1 ? 'now' : n - 1 - i >= 60 ? `${Math.floor((n - 1 - i) / 60)}h${(n - 1 - i) % 60 ? (n - 1 - i) % 60 + 'm' : ''}` : `${n - 1 - i}m`, a: k.races, b: k.ads }; });
     for (const m of minutes.keys()) if (m < nowM - KEEP_MS) minutes.delete(m);
     const tot = buckets.reduce((s, k) => ({ a: s.a + k.a, b: s.b + k.b }), { a: 0, b: 0 });
-    perMin.body.replaceChildren(h('div.row', { style: 'gap:18px;margin-bottom:6px' }, h('span.kpi', {}, h('b', { style: 'color:#38bdff' }, num(tot.a)), ' races'), h('span.kpi', {}, h('b', { style: 'color:#ffd23f' }, num(tot.b)), ' ads'), h('span.faint', {}, `in the last ${n >= 60 ? `${n / 60} hours` : `${n} minutes`}`), h('div', { style: 'margin-left:auto' }, windowTabs())),
-      minuteBars(buckets, ['#38bdff', '#ffd23f'], ['races', 'ads']), legend([['#38bdff', 'Races'], ['#ffd23f', 'Ads']]));
+    perMin.body.replaceChildren(h('div.row', { style: 'gap:18px;margin-bottom:6px' }, h('span.kpi', {}, h('b', { style: 'color:#8b8b93' }, num(tot.a)), ' races'), h('span.kpi', {}, h('b', { style: 'color:#d6b47a' }, num(tot.b)), ' ads'), h('span.faint', {}, `in the last ${n >= 60 ? `${n / 60} hours` : `${n} minutes`}`), h('div', { style: 'margin-left:auto' }, windowTabs())),
+      minuteBars(buckets, ['#8b8b93', '#d6b47a'], ['races', 'ads']), legend([['#8b8b93', 'Races'], ['#d6b47a', 'Ads']]));
   }
   function drawTicker() {
     const what = e => !e.d ? `${hours(e.u.seconds)} played in total` : [e.d.seconds > 0 ? `+${hours(e.d.seconds)} played` : null, e.d.races > 0 ? `+${e.d.races} race${e.d.races > 1 ? 's' : ''}` : null, e.d.ads > 0 ? `+${e.d.ads} ad${e.d.ads > 1 ? 's' : ''}` : null].filter(Boolean).join(' · ') || 'came back';
@@ -1506,11 +1527,15 @@ async function liveBoard(v, live, onLeave) {
   // ---------------------------------------------------------------- countries and versions today
   listen(fb.query(col(`stats_days/${dayKey()}/dims`), fb.limit(300)), snap => {
     const rows = snap.docs.map(d => ({ id: d.id, n: d.data().n || 0 }));
-    countries.body.replaceChildren(hbars(rows.filter(r => r.id.startsWith('c_')).sort((a, b) => b.n - a.n).slice(0, 8).map(r => ({ label: `${flag(r.id.slice(2))} ${countryName(r.id.slice(2))}`, value: r.n })), '#ff4fd8', 'No data yet.'));
-    const vs = rows.filter(r => r.id.startsWith('v_')).sort((a, b) => b.n - a.n), palette = ['#3dff9a', '#38bdff', '#ffd23f', '#ff4fd8', '#a26bff', '#22e6ff'];
-    const parts = vs.slice(0, 5).map((r, i) => ({ label: `v${r.id.slice(2)}`, value: r.n, color: palette[i] }));
-    if (vs.length > 5) parts.push({ label: 'Other', value: vs.slice(5).reduce((s, r) => s + r.n, 0), color: '#5b5680' });
-    versions.body.replaceChildren(vs.length ? donut(parts, vs[0] ? `v${vs[0].id.slice(2)}` : '-', 'most used') : empty('No data yet.'));
+    countries.body.replaceChildren(hbars(rows.filter(r => r.id.startsWith('c_')).sort((a, b) => b.n - a.n).slice(0, 8).map(r => ({ label: `${flag(r.id.slice(2))} ${countryName(r.id.slice(2))}`, value: r.n })), '#5c5c64', 'No data yet.'));
+  });
+  watchVersions(listen, (vs, newest, total) => {
+    const palette = ['#d6b47a', '#a1a1aa', '#71717a', '#52525b', '#3f3f46'];
+    const parts = vs.slice(0, 4).map((r, i) => ({ label: `v${r.v}${r.v === newest ? ' · latest' : ''}`, value: r.n, color: r.v === newest ? '#d6b47a' : palette[Math.min(i + 1, 4)] }));
+    if (vs.length > 4) parts.push({ label: 'Older', value: vs.slice(4).reduce((s, r) => s + r.n, 0), color: '#3f3f46' });
+    const old = vs.filter(r => r.v !== newest).reduce((s, r) => s + r.n, 0), onNew = total - old;
+    versions.body.replaceChildren(...(vs.length ? [donut(parts, newest ? `${Math.round(onNew / Math.max(total, 1) * 100)}%` : '-', newest ? `on v${newest}` : 'players'),
+      h('p.faint', {}, old ? `${num(old)} of ${num(total)} players today are on an older version.` : `All ${num(total)} players today are on the latest version.`)] : [empty('No data yet.')]));
   });
 
   // ---------------------------------------------------------------- go
