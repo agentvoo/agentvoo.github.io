@@ -1,49 +1,25 @@
-ADMIN PANEL UPDATE v5: TOTAL HOURS AUR TOP PLAYERS AB SACH ME REALTIME
-=====================================================================
+HIPPO ADMIN PANEL - UPDATE v6 (new design)
+==========================================
 
-KYA UPLOAD KARNA HAI (sirf 2 files)
-  GitHub repo agentvoo.github.io > HippoAdminPanel > website
+WHAT IS NEW
+- A completely new look: dark neon glass design, animated background, glowing charts.
+- Everything is in English.
+- Player names fixed everywhere: Analytics (Playing now, Live activity, Top players,
+  including the "Today" tab and the CSV export) and the Live Board.
+  Names are shared across the whole panel, cleaned of game colour tags like <color=...>,
+  and looked up automatically when a row has no name.
+- Live Board: new "Playing now" card - everyone online right now, by name, with level,
+  country and the river they are racing on. Updates in real time.
+- Live Board "Just now" feed now shows names and levels.
+
+HOW TO UPDATE (GitHub Pages)
+1. Open your admin panel repository on GitHub.
+2. Upload these files from the "website" folder and replace the old ones:
+     index.html
      style.css
      js/app.js
-  1-2 minute baad panel kholo aur Cmd+Shift+R dabao.
-  Rules me kuch nahi badla. Kuch deploy nahi karna.
+   (js/firebase.js and the assets folder are unchanged - re-uploading them is fine.)
+3. Commit. Wait 1-2 minutes, then open the panel and press Ctrl+Shift+R (Cmd+Shift+R on Mac)
+   to load the new version.
 
-KYA THEEK HUA
-  1) "Sab players ne milke kitna khela" (Live Board)
-     - Pehle: number beech-beech me RUK jata tha, phir ek dum jump karta tha,
-       aur kabhi asli se 5-10 minute AAGE chala jata tha (galat).
-     - Ab: har player ka time uski apni aakhri game report se gina jata hai.
-       Jitne log khel rahe hain, total har second utna badhta hai.
-       Report aate hi number server ke asli number pe aa jata hai, bina ruke.
-     - Kabhi asli se zyada nahi dikhata, kabhi peeche nahi jata.
-     - Card me ab likha aata hai: "X players abhi khel rahe hain, total har second +X sec".
-       Koi nahi khel raha to: "Abhi koi nahi khel raha, isliye total ruka hai."
-       (Koi nahi khel raha to total badhna hi nahi chahiye. Yahi asli data hai.)
-     - Refresh karo ya dusre page pe jao aur wapas aao: wahin se chalta hai.
-  2) Analytics > Top players
-     - Jo player online hai, uske Hours har second badhte hain (seconds tak dikhte hain).
-     - "Today" tab me bhi ab hours live badhte hain (pehle nahi badhte the).
-     - Ads aur Races game ki report aate hi badhte hain (aur flash hote hain).
-     - Search box me type karte waqt ab typing nahi kat-ti, aur list ka scroll
-       apni jagah rehta hai (pehle har second table dobara banti thi).
-  3) Analytics me 2 naye tiles: "Hours today (sab players)" aur
-     "Hours all time (sab players)", dono har second live.
-
-TEST KAISE HUA
-  Firebase emulator pe ek nakli game chalaya jo bilkul asli game ki tarah
-  report bhejta hai (har 40 s heartbeat, har 60 s stats, purane version wale
-  phone har 3 min), players aate-jaate rahe (7 se 18 online). Panel ka number
-  har second asli khele gaye time se milaya:
-    - Live Board total: asli se -8 se +5 second ke andar, kabhi ruka nahi,
-      kabhi peeche nahi gaya. (Purana code: 9.5 min aage, aur 30 baar ruka.)
-    - Top players: har player asli se -3 se +1 second ke andar (All time aur Today).
-    - Refresh ke baad bhi wahin se chala.
-
-DHYAN RAKHNA
-  - Panel PEHLI BAAR kholne par jo log pehle se khel rahe the, unka "aakhri report
-    ke baad wala" time pakka pata nahi hota. Isliye number thoda kam se shuru hota hai,
-    aur unki agli report (naya game: 1 minute, purana game: 3 minute) aate hi poora ho jata hai.
-  - Ads aur races game ki report se hi aate hain: naya game ad ke ~10 second baad
-    bhejta hai, purana version thoda der se.
-  - Ye sab naye game version ke saath aur bhi tez hoga (har 60 s report).
-    Naya game Play Store pe daalna abhi baaki hai.
+firestore.rules is NOT changed. Never upload firestore.rules to GitHub.

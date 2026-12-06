@@ -66,14 +66,14 @@ function toast(text, bad) {
 }
 function friendly(e) {
   const c = e && e.code || '';
-  if (c.includes('permission-denied')) return 'Permission nahi mili. firestore.rules deploy hue hain? (SETUP guide step 4)';
-  if (c.includes('unavailable') || c.includes('network')) return 'Internet ya Firebase se connection nahi hua. Dobara try karo.';
-  if (c.includes('popup-closed') || c.includes('cancelled-popup')) return 'Login window band ho gayi.';
-  if (c.includes('popup-blocked')) return 'Browser ne login popup rok diya. Popups allow karo.';
-  if (c.includes('unauthorized-domain')) return 'Ye website Firebase Auth me allow nahi hai (SETUP guide step 3).';
-  if (c.includes('operation-not-allowed')) return 'Firebase Auth me Google sign-in ON nahi hai (SETUP guide step 2).';
-  if (c.includes('api-key')) return 'Firebase config galat hai. Dobara paste karo.';
-  return (e && e.message) || 'Kuch galat ho gaya.';
+  if (c.includes('permission-denied')) return 'Permission denied. Are the firestore.rules deployed? (Setup guide, step 4)';
+  if (c.includes('unavailable') || c.includes('network')) return 'Could not reach Firebase. Check the internet and try again.';
+  if (c.includes('popup-closed') || c.includes('cancelled-popup')) return 'The sign-in window was closed.';
+  if (c.includes('popup-blocked')) return 'The browser blocked the sign-in popup. Allow popups for this site.';
+  if (c.includes('unauthorized-domain')) return 'This website is not an authorized domain in Firebase Auth (Setup guide, step 3).';
+  if (c.includes('operation-not-allowed')) return 'Google sign-in is not enabled in Firebase Auth (Setup guide, step 2).';
+  if (c.includes('api-key')) return 'The Firebase config is wrong. Paste it again.';
+  return (e && e.message) || 'Something went wrong.';
 }
 /** Runs a click's work: the button waits, and any failure is said in plain words. */
 function act(fn) {
@@ -92,7 +92,7 @@ function ask({ title, body, yes = 'Yes', danger, word }) {
     const ok = h(`button.btn.${danger ? 'bad' : 'go'}`, { disabled: !!word, onclick: () => close(true) }, yes);
     const back = h('div.modalback', { onclick: e => { if (e.target === back) close(false); } },
       h('div.modal', { role: 'dialog', 'aria-modal': 'true', 'aria-label': title }, h('h2', {}, title), body ? h('p', {}, body) : null,
-        word ? h('label.f', {}, h('span', {}, `Pakka karne ke liye ${word} likho`), typed) : null,
+        word ? h('label.f', {}, h('span', {}, `Type ${word} to confirm`), typed) : null,
         h('div.row', { style: 'justify-content:flex-end' }, h('button.btn.ghost', { onclick: () => close(false) }, 'Cancel'), ok)));
     document.body.append(back); document.addEventListener('keydown', esc); (typed || ok).focus();
   });
@@ -121,9 +121,46 @@ function agoText(sec) {
   return `${Math.floor(s / 86400)} days ago`;
 }
 const pic = base64 => typeof base64 === 'string' && base64.length > 20 && /^[A-Za-z0-9+/=]+$/.test(base64) ? `data:image/jpeg;base64,${base64}` : null;
-const avatar = (name, photo) => { const src = pic(photo); return src ? h('img.ava', { src, alt: '' }) : h('div.ava', {}, String(name || '?').trim().charAt(0).toUpperCase() || '?'); };
+const avatar = (name, photo) => { const src = pic(photo); return src ? h('img.ava', { src, alt: '' }) : h('div.ava', {}, [...cleanName(name)][0]?.toUpperCase() || '?'); };
 const col = name => fb.collection(db, name);
 const ref = (...path) => fb.doc(db, ...path);
+
+// ---------------------------------------------------------------- NameBook: every player's name, from any source, shared by all pages
+// stats_days rows carry no name and new stats rows can arrive before the game writes one, so a row never waits on its own
+// doc: the name comes from whatever already saw that player (users, stats_players, presence), else one batched lookup.
+const nameBook = new Map(), nameWaiting = new Set(), nameFailed = new Set(), nameSubs = new Set();
+let nameTimer = null;
+const cleanName = n => String(n ?? '').replace(/<[^>]*>/g, '').replace(/[\u0000-\u001f\u007f​-‏‪-‮]/g, '').replace(/\s+/g, ' ').trim().slice(0, 32);
+function learn(id, data) {
+  if (!id || !data) return;
+  const name = cleanName(data.name), was = nameBook.get(id) || {};
+  const next = { name: name || was.name || '', level: Number(data.level) || was.level || 0, country: data.country || was.country || '' };
+  if (next.name !== was.name || next.level !== was.level || next.country !== was.country) { nameBook.set(id, next); if (next.name !== was.name) nameChanged(); }
+}
+/** The best name known for a player. Unknown ids are looked up in the background; subscribers redraw when they land. */
+function nameOf(id, ...more) {
+  for (const m of more) { const c = cleanName(m); if (c) { learn(id, { name: c }); return c; } }
+  const known = nameBook.get(id)?.name;
+  if (known) return known;
+  if (id && !nameFailed.has(id)) { nameWaiting.add(String(id)); if (!nameTimer) nameTimer = setTimeout(lookUpNames, 120); }
+  return `Player ${showId(id)}`;
+}
+const levelOf = (id, ...more) => more.map(Number).find(x => x > 0) || nameBook.get(id)?.level || '-';
+async function lookUpNames() {
+  nameTimer = null;
+  const ids = [...nameWaiting].filter(id => !nameBook.get(id)?.name); nameWaiting.clear();
+  for (const part of chunks(ids, 30)) {
+    try {
+      const [users, stats] = await Promise.all([fb.getDocs(fb.query(col('users'), fb.where(fb.documentId(), 'in', part))), fb.getDocs(fb.query(col('stats_players'), fb.where(fb.documentId(), 'in', part)))]);
+      stats.docs.forEach(d => learn(d.id, d.data())); users.docs.forEach(d => learn(d.id, d.data()));
+      part.forEach(id => { if (!nameBook.get(id)?.name) nameFailed.add(id); });
+    } catch (e) { console.warn('names', e); }
+  }
+}
+let nameSoon = null;
+function nameChanged() { if (!nameSoon) nameSoon = setTimeout(() => { nameSoon = null; nameSubs.forEach(fn => { try { fn(); } catch (e) { console.warn(e); } }); }, 200); }
+/** Calls fn whenever new names arrive; returns the stop. */
+const onNames = fn => { nameSubs.add(fn); return () => nameSubs.delete(fn); };
 const docs = async q => (await fb.getDocs(q)).docs.map(d => ({ id: d.id, ...d.data() }));
 const count = async q => { try { return (await fb.getCountFromServer(q)).data().count; } catch (e) { console.warn(e); return null; } };
 async function logDo(action, detail) {
@@ -163,53 +200,53 @@ function readConfig() { try { const c = JSON.parse(localStorage.getItem(CONFIG_K
 function parseConfig(text) {
   const get = k => (String(text).match(new RegExp(`["']?${k}["']?\\s*:\\s*["']([^"']+)["']`)) || [])[1];
   const c = { apiKey: get('apiKey'), authDomain: get('authDomain'), projectId: get('projectId'), storageBucket: get('storageBucket'), messagingSenderId: get('messagingSenderId'), appId: get('appId') };
-  if (!c.apiKey || !c.projectId) throw new Error('Isme apiKey aur projectId nahi mile. Poora firebaseConfig paste karo.');
-  if (c.projectId !== PROJECT) throw new Error(`Ye config "${c.projectId}" project ka hai. Game ka project ${PROJECT} hai.`);
+  if (!c.apiKey || !c.projectId) throw new Error('No apiKey or projectId found. Paste the whole firebaseConfig.');
+  if (c.projectId !== PROJECT) throw new Error(`This config is for the project "${c.projectId}". The game's project is ${PROJECT}.`);
   c.authDomain = c.authDomain || `${PROJECT}.firebaseapp.com`;
   return c;
 }
 function setupScreen() {
   const box = h('textarea', { rows: 8, placeholder: 'const firebaseConfig = {\n  apiKey: "...",\n  authDomain: "...",\n  projectId: "fart2-d0d9f",\n  ...\n};', 'aria-label': 'Firebase config' });
   root.replaceChildren(h('div.center', {}, h('div.auth', {},
-    h('img', { src: 'assets/logo.png', alt: 'Hippo Raft Rush' }), h('h1', {}, 'Pehli baar setup'),
+    h('img', { src: 'assets/logo.png', alt: 'Hippo Raft Rush' }), h('h1', {}, 'First-time setup'),
     h('ol.steps', {},
-      h('li', {}, 'Firebase console me ', h('b', {}, 'Project settings'), ' kholo.'),
-      h('li', {}, 'Neeche ', h('b', {}, 'Your apps'), ' me ', h('b', {}, 'Web </>'), ' app banao (naam: Admin Panel).'),
-      h('li', {}, 'Jo ', h('b', {}, 'firebaseConfig'), ' dikhe, poora copy karke yahan paste karo.')),
+      h('li', {}, 'In the Firebase console, open ', h('b', {}, 'Project settings'), '.'),
+      h('li', {}, 'Under ', h('b', {}, 'Your apps'), ', add a ', h('b', {}, 'Web </>'), ' app (name: Admin Panel).'),
+      h('li', {}, 'Copy the whole ', h('b', {}, 'firebaseConfig'), ' it shows and paste it here.')),
     box, h('button.btn.go.big', { onclick: () => { try { localStorage.setItem(CONFIG_KEY, JSON.stringify(parseConfig(box.value))); start(); } catch (e) { toast(e.message, true); } } }, 'SAVE'),
-    h('p.faint', {}, 'Ye sirf is browser me save hota hai. Is config me koi password nahi hota.'))));
+    h('p.faint', {}, 'Saved in this browser only. The config holds no password.'))));
 }
 function loginScreen() {
   root.replaceChildren(h('div.center', {}, h('div.auth', {},
     h('img', { src: 'assets/logo.png', alt: 'Hippo Raft Rush' }), h('h1', {}, 'Admin Panel'),
-    h('p.muted', { style: 'text-align:center' }, 'Apne Google account se login karo.'),
+    h('p.muted', { style: 'text-align:center' }, 'Sign in with your Google account.'),
     h('button.btn.gold.big', { onclick: act(async () => {
       const provider = new fb.GoogleAuthProvider(); provider.setCustomParameters({ prompt: 'select_account' });
       await fb.signInWithPopup(auth, provider);
     }) }, 'LOGIN WITH GOOGLE'),
     emulator ? h('button.btn', { id: 'emuLogin', onclick: act(() => fb.signInWithCredential(auth, fb.GoogleAuthProvider.credential(JSON.stringify({ sub: new URLSearchParams(location.search).get('emu') || 'admin1', email: `${new URLSearchParams(location.search).get('emu') || 'admin1'}@example.com`, email_verified: true })))) }, 'Emulator login') : null,
-    h('button.btn.small.ghost', { onclick: async () => { if (await ask({ title: 'Firebase config badlein?', yes: 'Change' })) { localStorage.removeItem(CONFIG_KEY); location.reload(); } } }, 'Change Firebase config'))));
+    h('button.btn.small.ghost', { onclick: async () => { if (await ask({ title: 'Change the Firebase config?', yes: 'Change' })) { localStorage.removeItem(CONFIG_KEY); location.reload(); } } }, 'Change Firebase config'))));
 }
 function notAdminScreen() {
   const copy = h('button.btn.small', { onclick: act(async () => { await navigator.clipboard.writeText(me.uid); toast('Copied!'); }) }, icon('copy'), 'Copy');
   root.replaceChildren(h('div.center', {}, h('div.auth', {},
-    h('img', { src: 'assets/logo.png', alt: 'Hippo Raft Rush' }), h('h1', {}, 'Bas ek last step'),
-    h('p.muted', {}, 'Ye Google account abhi admin nahi hai. Ye kaam Firebase me sirf EK BAAR karna hai:'),
+    h('img', { src: 'assets/logo.png', alt: 'Hippo Raft Rush' }), h('h1', {}, 'One last step'),
+    h('p.muted', {}, 'This Google account is not an admin yet. Do this once in Firebase:'),
     h('div.code', {}, h('code', {}, me.uid), copy),
     h('ol.steps', {},
-      h('li', {}, 'Firebase console > ', h('b', {}, 'Firestore Database'), ' kholo.'),
-      h('li', {}, h('b', {}, '+ Start collection'), ' dabao. Collection ID: ', h('b', {}, 'admins')),
-      h('li', {}, 'Document ID me upar wala code paste karo.'),
+      h('li', {}, 'Open Firebase console > ', h('b', {}, 'Firestore Database'), '.'),
+      h('li', {}, 'Press ', h('b', {}, '+ Start collection'), '. Collection ID: ', h('b', {}, 'admins')),
+      h('li', {}, 'Paste the code above as the Document ID.'),
       h('li', {}, 'Field: ', h('b', {}, 'role'), ' (string) = ', h('b', {}, 'owner'), '. Save.')),
-    h('button.btn.go.big', { onclick: () => location.reload() }, 'HO GAYA, CHECK KARO'),
-    h('button.btn.ghost', { onclick: () => fb.signOut(auth) }, 'Dusra account'))));
+    h('button.btn.go.big', { onclick: () => location.reload() }, 'DONE, CHECK AGAIN'),
+    h('button.btn.ghost', { onclick: () => fb.signOut(auth) }, 'Use another account'))));
 }
 
 // ------------------------------------------------------------------ the frame
 const NAV = [
   ['', [['dashboard', 'Dashboard', 'home'], ['live', 'Live Board', 'pulse'], ['analytics', 'Analytics', 'chart'], ['support', 'Help & Support', 'help']]],
-  ['BHEJO', [['gift', 'Send Gift / Mail', 'gift'], ['notify', 'Notification', 'bell'], ['history', 'Sent Mail', 'mail']]],
-  ['LOG', [['forms', 'Creator Forms', 'form'], ['creators', 'Creators', 'star'], ['partners', 'Partners', 'crown'], ['players', 'Players', 'users']]],
+  ['SEND', [['gift', 'Send Gift / Mail', 'gift'], ['notify', 'Notification', 'bell'], ['history', 'Sent Mail', 'mail']]],
+  ['COMMUNITY', [['forms', 'Creator Forms', 'form'], ['creators', 'Creators', 'star'], ['partners', 'Partners', 'crown'], ['players', 'Players', 'users']]],
   ['GAME', [['rivers', 'Rivers', 'river'], ['reports', 'Reports', 'flag'], ['settings', 'Game Settings', 'gear'], ['log', 'Activity Log', 'log']]],
 ];
 const PAGES = { dashboard, live: liveBoard, analytics, support, gift: v => composer(v, false), notify: v => composer(v, true), history, forms, creators: v => people(v, 'creators'), partners: v => people(v, 'partners'), players, rivers, reports, settings, log: activity };
@@ -250,7 +287,7 @@ async function route() {
 async function dashboard(v, live, onLeave) {
   // Live: the waiting forms and the last actions come by listener; the counts are re-counted on the server every 30 s.
   const stats = h('div.stats'), formsBox = h('div.card.stack', {}, loading()), logsBox = h('div.card.stack', {}, loading());
-  v.replaceChildren(head('Dashboard', 'Game ka sab kuch ek jagah.', h('span.livepill', {}, h('i'), 'LIVE')), stats,
+  v.replaceChildren(head('Dashboard', 'Everything about the game in one place.', h('span.livepill', {}, h('i'), 'LIVE')), stats,
     h('div.two', {}, formsBox, h('div.stack', {},
       h('div.card.stack', {}, h('h2', {}, 'Quick actions'), h('div.row', {}, h('button.btn.gold', { onclick: () => go('gift') }, icon('gift'), 'Send gift'), h('button.btn', { onclick: () => go('notify') }, icon('bell'), 'Notification'), h('button.btn', { onclick: () => go('analytics') }, icon('chart'), 'Analytics'), h('button.btn', { onclick: () => go('support') }, icon('help'), 'Support'), h('button.btn', { onclick: () => go('partners') }, icon('crown'), 'Add partner'))),
       logsBox)));
@@ -262,20 +299,20 @@ async function dashboard(v, live, onLeave) {
       count(col('wow_rivers')), count(col('mail')), count(col('wow_reports')), count(col('photo_reports')), count(fb.query(col('users'), fb.where('seen', '>=', String(nowS - 100)))), count(fb.query(col('support'), fb.where('status', '==', 'open')))]);
     if (!live()) return;
     stats.replaceChildren(stat(onlineNow, 'Online now', 'analytics', 'var(--green)'), stat(pending, 'Forms waiting', 'forms', 'var(--gold)', pending > 0), stat(openSupport, 'Support waiting', 'support', 'var(--blue)', openSupport > 0), stat(players_, 'Players', 'players', 'var(--blue)'), stat(creators, 'Creators', 'creators', 'var(--pink)'), stat(partners, 'Partners', 'partners', 'var(--gold)'),
-      stat(rivers_, 'Creator rivers', 'rivers', '#5ce0d8'), stat(mails, 'Mails sent', 'history', 'var(--green)'), stat((rr || 0) + (pr || 0), 'Reports', 'reports', 'var(--red)', (rr || 0) + (pr || 0) > 0));
+      stat(rivers_, 'Creator rivers', 'rivers', '#22e6ff'), stat(mails, 'Mails sent', 'history', 'var(--green)'), stat((rr || 0) + (pr || 0), 'Reports', 'reports', 'var(--red)', (rr || 0) + (pr || 0) > 0));
   }
   const stops = [];
   stops.push(fb.onSnapshot(fb.query(col('wow_apply'), fb.where('status', '==', 'pending'), fb.limit(5)), snap => {
     if (!live()) return;
     const recent = snap.docs.map(d => ({ id: d.id, ...d.data() }));
     formsBox.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Forms waiting'), h('button.btn.small', { onclick: () => go('forms') }, 'See all')),
-      recent.length ? h('div.list', {}, recent.map(a => h('div.item', {}, avatar(a.name), h('div.grow', {}, h('div.name', {}, a.name || 'Player'), h('div.faint.mono', {}, showId(a.id))), h('span.tag.y', {}, 'pending')))) : empty('Koi form pending nahi hai.'));
+      recent.length ? h('div.list', {}, recent.map(a => h('div.item', {}, avatar(a.name), h('div.grow', {}, h('div.name', {}, a.name || 'Player'), h('div.faint.mono', {}, showId(a.id))), h('span.tag.y', {}, 'pending')))) : empty('No forms waiting.'));
     counts().catch(console.warn);
   }, e => formsBox.replaceChildren(h('div.note.danger', {}, friendly(e)))));
   stops.push(fb.onSnapshot(fb.query(col('admin_log'), fb.orderBy('at', 'desc'), fb.limit(6)), snap => {
     if (!live()) return;
     const logs = snap.docs.map(d => d.data());
-    logsBox.replaceChildren(h('h2', {}, 'Last actions'), logs.length ? h('div.list', {}, logs.map(l => h('div.item', {}, h('div.grow', {}, h('div.name', {}, l.action), h('div.faint', {}, whenText(l.at)))))) : h('p.faint', {}, 'Abhi kuch nahi.'));
+    logsBox.replaceChildren(h('h2', {}, 'Last actions'), logs.length ? h('div.list', {}, logs.map(l => h('div.item', {}, h('div.grow', {}, h('div.name', {}, l.action), h('div.faint', {}, whenText(l.at)))))) : h('p.faint', {}, 'Nothing yet.'));
   }, e => logsBox.replaceChildren(h('div.note.danger', {}, friendly(e)))));
   await counts();
   const timer = setInterval(() => { if (live() && !document.hidden) counts().catch(console.warn); }, 30000);
@@ -286,14 +323,14 @@ async function dashboard(v, live, onLeave) {
 function composer(v, pushOnly) {
   const given = prefill || {}; prefill = null;
   const s = { to: given.id ? 'ids' : 'ids', checked: {} };
-  const ids = h('textarea', { rows: 2, value: given.id || '', placeholder: '12345678, 87654321\nEk ya bohot saari IDs', 'aria-label': 'Player IDs', oninput: () => { s.checked = {}; paint(); } });
+  const ids = h('textarea', { rows: 2, value: given.id || '', placeholder: '12345678, 87654321\nOne or many IDs', 'aria-label': 'Player IDs', oninput: () => { s.checked = {}; paint(); } });
   const title = h('input', { maxlength: MAX_TITLE, placeholder: pushOnly ? 'New update is here!' : 'Thank you, Creator!', oninput: () => paint() });
-  const message = h('textarea', { maxlength: MAX_MESSAGE, placeholder: 'Mail ke andar ka message...', oninput: () => paint() });
-  const push = h('input', { maxlength: MAX_PUSH, placeholder: pushOnly ? 'Double Bubbles weekend starts now!' : 'Khali chhodo to: Check your mail! A surprise is waiting', oninput: () => paint() });
+  const message = h('textarea', { maxlength: MAX_MESSAGE, placeholder: 'The message inside the mail...', oninput: () => paint() });
+  const push = h('input', { maxlength: MAX_PUSH, placeholder: pushOnly ? 'Double Bubbles weekend starts now!' : 'Leave empty for: Check your mail! A surprise is waiting', oninput: () => paint() });
   const num = ph => h('input', { type: 'number', min: 0, inputmode: 'numeric', placeholder: ph, oninput: () => paint() });
   const pearls = num('0'), bubbles = num('0'), level = num('-'), rp = num('-');
-  const seg = h('div.seg', { role: 'group', 'aria-label': 'Kisko bhejna hai' });
-  const idsBox = h('div.stack', {}, field('Player IDs', ids, 'space ke saath bhi chalega'));
+  const seg = h('div.seg', { role: 'group', 'aria-label': 'Who gets it' });
+  const idsBox = h('div.stack', {}, field('Player IDs', ids, 'spaces are fine'));
   const chips = h('div.chips'), preview = h('div'), warn = h('div');
   const AUD = [['ids', 'Player ID'], ['creators', 'All Creators'], ['partners', 'All Partners'], ['all', 'Everyone']];
   const amount = el => Math.round(Number(el.value) || 0);
@@ -301,39 +338,39 @@ function composer(v, pushOnly) {
     seg.replaceChildren(...AUD.map(([k, l]) => h('button', { class: s.to === k ? 'on' : '', 'aria-pressed': String(s.to === k), onclick: () => { s.to = k; paint(); } }, l)));
     idsBox.hidden = s.to !== 'ids';
     const { ids: list, bad } = parseIds(ids.value);
-    chips.replaceChildren(...list.map(id => { const c = s.checked[id]; return h('span.chip', { class: c === undefined ? '' : c ? 'ok' : 'no' }, c ? `${c} · ${showId(id)}` : c === false ? `${showId(id)} nahi mila` : showId(id)); }), ...bad.map(x => h('span.chip.no', {}, `${x} galat ID`)));
+    chips.replaceChildren(...list.map(id => { const c = s.checked[id]; return h('span.chip', { class: c === undefined ? '' : c ? 'ok' : 'no' }, c ? `${c} · ${showId(id)}` : c === false ? `${showId(id)} not found` : showId(id)); }), ...bad.map(x => h('span.chip.no', {}, `${x} is not a valid ID`)));
     const gifts = [[amount(pearls), 'Pearls'], [amount(bubbles), 'Bubbles'], [amount(level), 'Level'], [amount(rp), 'RP']].filter(g => g[0] > 0);
     const headText = title.value.trim() || (pushOnly && push.value.trim()) || (gifts.length ? 'A gift for you!' : 'Message');
-    preview.replaceChildren(h('div.lab', { style: 'margin-bottom:6px' }, 'Player ko aisa dikhega'),
+    preview.replaceChildren(h('div.lab', { style: 'margin-bottom:6px' }, 'What the player sees'),
       h('div.preview', {}, h('div.from', {}, 'Hippo Raft Rush Official'), h('h3', {}, headText), h('div.msg', {}, message.value || (pushOnly ? push.value : '') || '...'), gifts.length ? h('div.gifts', {}, gifts.map(([n, l]) => h('span.gift', {}, `${l === 'Level' ? 'Level ' + n : '+' + n.toLocaleString('en-IN') + ' ' + l}`))) : null),
       h('div.phone', {}, h('b', {}, 'Hippo Raft Rush Official'), h('span', {}, push.value.trim() || 'Check your mail! A surprise is waiting for you')));
-    warn.replaceChildren(...(s.to === 'all' && gifts.length ? [h('div.note.danger', {}, 'Ye gift SAB players ko milega. Bhejne se pehle amount dobara dekh lo.')] : []));
+    warn.replaceChildren(...(s.to === 'all' && gifts.length ? [h('div.note.danger', {}, 'This gift goes to EVERY player. Check the amounts before you send.')] : []));
   }
   async function send() {
     const t = title.value.trim(), m = message.value.trim(), p = push.value.trim();
-    if (pushOnly && !p) return toast('Notification ka text likho.', true);
-    if (!pushOnly && !t) return toast('Title likho.', true);
+    if (pushOnly && !p) return toast('Write the notification text.', true);
+    if (!pushOnly && !t) return toast('Write a title.', true);
     for (const [el, most, label] of [[pearls, MAX_GIFT, 'Pearls'], [bubbles, MAX_GIFT, 'Bubbles'], [level, MAX_LEVEL, 'Level'], [rp, MAX_GIFT, 'RP']]) {
       const n = Number(el.value || 0);
-      if (!Number.isInteger(n) || n < 0 || n > most) return toast(`${label} 0 se ${most.toLocaleString('en-IN')} ke beech pura number hona chahiye.`, true);
+      if (!Number.isInteger(n) || n < 0 || n > most) return toast(`${label} must be a whole number from 0 to ${most.toLocaleString('en-IN')}.`, true);
     }
-    let targets = [s.to], who = { creators: 'sab Creators', partners: 'sab Partners', all: 'SAB players' }[s.to];
+    let targets = [s.to], who = { creators: 'all Creators', partners: 'all Partners', all: 'ALL players' }[s.to];
     if (s.to === 'ids') {
       const { ids: list, bad } = parseIds(ids.value);
-      if (bad.length) return toast(`Galat ID: ${bad[0]}`, true);
-      if (!list.length) return toast('Kam se kam ek Player ID daalo.', true);
-      if (list.length > 200) return toast('Ek baar me 200 IDs tak.', true);
+      if (bad.length) return toast(`Not a valid ID: ${bad[0]}`, true);
+      if (!list.length) return toast('Enter at least one Player ID.', true);
+      if (list.length > 200) return toast('Up to 200 IDs at a time.', true);
       const found = await names(list);
       list.forEach(id => { s.checked[id] = found[id] ? (found[id].name || 'Player') : false; });
       paint();
       const missing = list.filter(id => !found[id]);
-      if (missing.length) return toast(`Ye ID game me nahi mili: ${showId(missing[0])}`, true);
+      if (missing.length) return toast(`This ID is not in the game: ${showId(missing[0])}`, true);
       targets = list; who = list.length === 1 ? `${found[list[0]].name || 'Player'} (${showId(list[0])})` : `${list.length} players`;
     }
     const gift = { pearls: amount(pearls), bubbles: amount(bubbles), level: amount(level), rp: amount(rp) };
     const has = Object.values(gift).some(Boolean);
     const summary = [gift.pearls && `${gift.pearls} Pearls`, gift.bubbles && `${gift.bubbles} Bubbles`, gift.level && `Level ${gift.level}`, gift.rp && `${gift.rp} RP`].filter(Boolean).join(', ');
-    const okay = await ask({ title: pushOnly ? 'Notification bhejein?' : 'Mail bhejein?', body: `Kisko: ${who}\n${has ? `Gift: ${summary}\n` : ''}\nEk baar player ne collect kar liya to wapas nahi hoga.`, yes: 'SEND', danger: s.to === 'all', word: s.to === 'all' ? 'SEND' : null });
+    const okay = await ask({ title: pushOnly ? 'Send the notification?' : 'Send the mail?', body: `To: ${who}\n${has ? `Gift: ${summary}\n` : ''}\nOnce a player collects it, it cannot be taken back.`, yes: 'SEND', danger: s.to === 'all', word: s.to === 'all' ? 'SEND' : null });
     if (!okay) return;
     const heading = (t || (pushOnly ? p : '')).slice(0, MAX_TITLE), body = (m || (pushOnly ? p : '')).slice(0, MAX_MESSAGE);
     await inBatches(targets, (b, to) => {
@@ -343,22 +380,22 @@ function composer(v, pushOnly) {
       b.set(fb.doc(col('mail')), data);
     });
     await logDo(pushOnly ? 'Notification sent' : 'Mail sent', `${who}${has ? ': ' + summary : ''} - ${heading}`);
-    toast(`Bhej diya: ${who}`);
+    toast(`Sent to ${who}`);
     [title, message, push, pearls, bubbles, level, rp].forEach(el => { el.value = ''; }); if (s.to === 'ids') ids.value = ''; s.checked = {}; paint();
   }
   v.replaceChildren(
-    head(pushOnly ? 'Notification' : 'Send Gift / Mail', pushOnly ? 'Players ke phone pe notification, aur wahi message unke MAIL me.' : 'Pearls, Bubbles, Level ya Rank seedha player ke MAIL me.'),
+    head(pushOnly ? 'Notification' : 'Send Gift / Mail', pushOnly ? 'A push notification on players\' phones, with the same message in their MAIL.' : 'Pearls, Bubbles, Level or Rank Points, straight into the player\'s MAIL.'),
     h('div.two', {},
-      h('div.card.stack', {}, h('div.stack', {}, h('div.lab', {}, 'Kisko bhejna hai?'), seg), idsBox, chips, warn,
-        pushOnly ? field('Notification text', push, `${MAX_PUSH} letters tak`) : null,
+      h('div.card.stack', {}, h('div.stack', {}, h('div.lab', {}, 'Who gets it?'), seg), idsBox, chips, warn,
+        pushOnly ? field('Notification text', push, `up to ${MAX_PUSH} letters`) : null,
         field('Title', title, pushOnly ? 'optional' : ''), field('Message', message, pushOnly ? 'optional' : ''),
         pushOnly ? null : h('div.fields', {}, field('Pearls', pearls), field('Bubbles', bubbles), field('Level', level, '1-100'), field('Rank Points', rp)),
         pushOnly ? null : h('div.chips', {}, [[100, 500], [500, 5000], [1000, 10000]].map(([a, b]) => h('button.chip', { onclick: () => { pearls.value = a; bubbles.value = b; paint(); } }, `${a} Pearls + ${b.toLocaleString('en-IN')} Bubbles`))),
         pushOnly ? null : field('Notification text', push, 'optional'),
         h('button.btn.go.big', { onclick: act(send) }, icon(pushOnly ? 'bell' : 'gift'), pushOnly ? 'SEND NOTIFICATION' : 'SEND')),
       h('div.stack', {}, h('div.card', {}, preview),
-        h('div.note', {}, 'Notification 1 se 15 minute me aata hai. Player ne game ek baar khola ho aur notifications allow ki hon tabhi milega. Game khula ho to MAIL button pe red number aata hai.'),
-        s.to ? h('div.note', {}, 'All Creators / Partners / Everyone wala mail sirf unhe milta hai jo bhejte waqt us group me the.') : null)));
+        h('div.note', {}, 'A notification arrives within 1 to 15 minutes, only for players who opened the game once and allowed notifications. With the game open, the MAIL button shows a red number.'),
+        s.to ? h('div.note', {}, 'Mail to All Creators / Partners / Everyone reaches only those in that group at the moment it is sent.') : null)));
   paint();
 }
 
@@ -370,16 +407,16 @@ async function history(v, live) {
   const toLabel = to => ({ all: 'Everyone', creators: 'Creators', partners: 'Partners' }[to] || `ID ${showId(to)}`);
   list.append(...rows.map(m => {
     const got = h('span.tag', {}, '...');
-    const row = h('div.item', {}, h('div.grow', {}, h('div.name', {}, m.title || '(no title)'), h('div.faint', {}, `${toLabel(m.to)} · ${m.sentAt ? whenText(m.sentAt) : 'purana mail'}`)),
+    const row = h('div.item', {}, h('div.grow', {}, h('div.name', {}, m.title || '(no title)'), h('div.faint', {}, `${toLabel(m.to)} · ${m.sentAt ? whenText(m.sentAt) : 'old mail'}`)),
       h('div.chips', {}, m.pearls ? h('span.tag.p', {}, `${m.pearls} Pearls`) : null, m.bubbles ? h('span.tag.b', {}, `${m.bubbles} Bubbles`) : null, m.level ? h('span.tag.g', {}, `Lv ${m.level}`) : null, m.rp ? h('span.tag.y', {}, `${m.rp} RP`) : null, m.push ? h('span.tag', {}, 'push') : null, m.pearls || m.bubbles || m.level || m.rp ? got : null),
       h('button.btn.small.bad', { 'aria-label': 'Delete mail', onclick: act(async () => {
-        if (!await ask({ title: 'Mail delete karein?', body: 'Jisne abhi tak collect nahi kiya unko ab nahi milega. Jo le chuke hain unka gift rahega.', yes: 'Delete', danger: true })) return;
-        await fb.deleteDoc(ref('mail', m.id)); await logDo('Mail deleted', `${toLabel(m.to)} - ${m.title || ''}`); row.remove(); toast('Delete ho gaya');
+        if (!await ask({ title: 'Delete this mail?', body: 'Players who have not collected it will no longer get it. Gifts already collected stay.', yes: 'Delete', danger: true })) return;
+        await fb.deleteDoc(ref('mail', m.id)); await logDo('Mail deleted', `${toLabel(m.to)} - ${m.title || ''}`); row.remove(); toast('Deleted');
       }) }, icon('trash')));
     if (m.pearls || m.bubbles || m.level || m.rp) count(fb.query(col('mail_claims'), fb.where(fb.documentId(), '>=', `${m.id}_`), fb.where(fb.documentId(), '<', `${m.id}\``))).then(n => { got.textContent = n === null ? '-' : `${n} collected`; });
     return row;
   }));
-  v.replaceChildren(head('Sent Mail', 'Jo bheja, kisko bheja, kitno ne collect kiya.', h('button.btn.gold', { onclick: () => go('gift') }, icon('gift'), 'New mail')), h('div.card', {}, rows.length ? list : empty('Abhi tak koi mail nahi bheja.')));
+  v.replaceChildren(head('Sent Mail', 'What was sent, to whom, and how many collected it.', h('button.btn.gold', { onclick: () => go('gift') }, icon('gift'), 'New mail')), h('div.card', {}, rows.length ? list : empty('No mail sent yet.')));
 }
 
 // ------------------------------------------------------------------ creators, partners
@@ -405,8 +442,8 @@ async function people(v, kind) {
   const creators = kind === 'creators', coll = creators ? 'wow_creators' : 'partners', word = creators ? 'Creator' : 'Partner';
   const rows = await docs(fb.query(col(coll), fb.limit(500)));
   const info = await names(rows.map(r => r.id));
-  const input = h('input', { placeholder: 'Player ID, jaise 1234 5678', 'aria-label': 'Player ID', inputmode: 'numeric' });
-  const search = h('input', { placeholder: 'Naam ya ID se dhoondo', 'aria-label': 'Search', oninput: () => draw() });
+  const input = h('input', { placeholder: 'Player ID, e.g. 1234 5678', 'aria-label': 'Player ID', inputmode: 'numeric' });
+  const search = h('input', { placeholder: 'Search by name or ID', 'aria-label': 'Search', oninput: () => draw() });
   const list = h('div.list');
   const reload = () => route();
   function draw() {
@@ -415,20 +452,20 @@ async function people(v, kind) {
     list.replaceChildren(...(shown.length ? shown.map(r => { const u = info[r.id] || {}; return h('div.item', {}, avatar(u.name), h('div.grow', {}, h('div.name', {}, u.name || 'Unknown player'), h('div.faint.mono', {}, `${showId(r.id)} · since ${r.since || '-'}`)),
       h('span.tag', {}, `Lv ${u.level || '-'}`), h('span.faint', {}, agoText(u.seen)),
       h('button.btn.small.gold', { onclick: () => go('gift', { id: r.id }) }, 'Gift'),
-      h('button.btn.small.bad', { onclick: act(async () => { if (!await ask({ title: `${word} hatana hai?`, body: `${u.name || showId(r.id)} se ${word} ${creators ? 'access' : 'title'} wapas le lenge.${creators ? ' Uski published rivers rahengi.' : ''}`, yes: 'Remove', danger: true })) return; await revoke(kind, r.id); toast('Hata diya'); reload(); }) }, 'Remove')); }) : [empty(`Koi ${word} nahi mila.`)]));
+      h('button.btn.small.bad', { onclick: act(async () => { if (!await ask({ title: `Remove this ${word}?`, body: `${u.name || showId(r.id)} will lose the ${word} ${creators ? 'access' : 'title'}.${creators ? ' Their published rivers stay.' : ''}`, yes: 'Remove', danger: true })) return; await revoke(kind, r.id); toast('Removed'); reload(); }) }, 'Remove')); }) : [empty(`No ${word}s found.`)]));
   }
   const add = act(async () => {
     const { ids, bad } = parseIds(input.value);
-    if (bad.length || ids.length !== 1) return toast('Ek sahi 8 number ki Player ID daalo.', true);
+    if (bad.length || ids.length !== 1) return toast('Enter one valid 8-digit Player ID.', true);
     const id = ids[0], snap = await fb.getDoc(ref('users', id));
-    if (!snap.exists()) return toast(`ID ${showId(id)} game me nahi mili.`, true);
-    if (rows.some(r => r.id === id)) return toast('Ye pehle se hai.', true);
-    if (!await ask({ title: `${word} banayein?`, body: `${snap.data().name || 'Player'} (${showId(id)})`, yes: 'Yes, add' })) return;
-    await grant(kind, id); toast(`${snap.data().name || 'Player'} ab ${word} hai`); reload();
+    if (!snap.exists()) return toast(`ID ${showId(id)} is not in the game.`, true);
+    if (rows.some(r => r.id === id)) return toast('Already on the list.', true);
+    if (!await ask({ title: `Make ${word}?`, body: `${snap.data().name || 'Player'} (${showId(id)})`, yes: 'Yes, add' })) return;
+    await grant(kind, id); toast(`${snap.data().name || 'Player'} is now a ${word}`); reload();
   });
   if (!live()) return;
   draw();
-  v.replaceChildren(head(creators ? 'Creators' : 'Partners', creators ? 'Jinko river banane ka access hai. Golden Rivers Creator title apne aap milta hai.' : 'Jinke paas "Hippo Raft Rush Official Partner" title hai.'),
+  v.replaceChildren(head(creators ? 'Creators' : 'Partners', creators ? 'Players who can build rivers. They get the Golden Rivers Creator title automatically.' : 'Players with the "Hippo Raft Rush Official Partner" title.'),
     h('div.card.stack', { style: 'margin-bottom:14px' }, h('h2', {}, `New ${word}`), h('div.row', {}, h('div.grow', {}, input), h('button.btn.go', { onclick: add }, `Add ${word}`))),
     h('div.card.stack', {}, h('div.row.between', {}, h('h2', {}, `${rows.length} ${word}${rows.length === 1 ? '' : 's'}`), h('div', { style: 'width:min(300px,100%)' }, search)), list));
 }
@@ -446,20 +483,20 @@ async function forms(v, live) {
     const n = k => apps.filter(a => k === 'all' || state(a) === k).length;
     tabs.replaceChildren(...[['pending', 'Pending'], ['approved', 'Approved'], ['denied', 'Denied'], ['all', 'All']].map(([k, l]) => h('button.tab', { class: tab === k ? 'on' : '', onclick: () => { tab = k; draw(); } }, `${l} (${n(k)})`)));
     const shown = apps.filter(a => tab === 'all' || state(a) === tab);
-    grid.replaceChildren(...(shown.length ? shown.map(card) : [h('div.card', { style: 'grid-column:1/-1' }, empty(tab === 'pending' ? 'Sab forms ho gaye. Koi pending nahi.' : 'Yahan kuch nahi.'))]));
+    grid.replaceChildren(...(shown.length ? shown.map(card) : [h('div.card', { style: 'grid-column:1/-1' }, empty(tab === 'pending' ? 'All done. No forms waiting.' : 'Nothing here.'))]));
   }
   function card(a) {
     const st = state(a);
-    const yes = h('button.btn.go', { onclick: act(async () => { await grant('creators', a.id); isCreator.add(a.id); a.status = 'approved'; toast(`${a.name || 'Player'} ab Creator hai`); draw(); refreshBadge(); }) }, 'APPROVE');
-    const no = h('button.btn.bad', { onclick: act(async () => { if (!await ask({ title: 'Form deny karein?', body: `${a.name || 'Player'} ko game me "Not this time" dikhega.`, yes: 'Deny', danger: true })) return; await fb.updateDoc(ref('wow_apply', a.id), { status: 'denied' }); await logDo('Creator form denied', showId(a.id)); a.status = 'denied'; toast('Deny kar diya'); draw(); refreshBadge(); }) }, 'DENY');
-    const again = h('button.btn.small', { onclick: act(async () => { if (!await ask({ title: 'Dobara apply karne dein?', body: 'Ye form hat jayega aur player phir se form bhar sakega.', yes: 'Allow' })) return; await fb.deleteDoc(ref('wow_apply', a.id)); await logDo('Creator form reset', showId(a.id)); apps.splice(apps.indexOf(a), 1); toast('Ab dobara apply kar sakta hai'); draw(); refreshBadge(); }) }, 'Allow re-apply');
-    const remove = h('button.btn.small.bad', { onclick: act(async () => { if (!await ask({ title: 'Creator access hatana hai?', yes: 'Remove', danger: true })) return; await revoke('creators', a.id); isCreator.delete(a.id); a.status = 'denied'; toast('Hata diya'); draw(); }) }, 'Remove access');
+    const yes = h('button.btn.go', { onclick: act(async () => { await grant('creators', a.id); isCreator.add(a.id); a.status = 'approved'; toast(`${a.name || 'Player'} is now a Creator`); draw(); refreshBadge(); }) }, 'APPROVE');
+    const no = h('button.btn.bad', { onclick: act(async () => { if (!await ask({ title: 'Deny this form?', body: `${a.name || 'Player'} will see "Not this time" in the game.`, yes: 'Deny', danger: true })) return; await fb.updateDoc(ref('wow_apply', a.id), { status: 'denied' }); await logDo('Creator form denied', showId(a.id)); a.status = 'denied'; toast('Denied'); draw(); refreshBadge(); }) }, 'DENY');
+    const again = h('button.btn.small', { onclick: act(async () => { if (!await ask({ title: 'Allow a new application?', body: 'This form is removed and the player can apply again.', yes: 'Allow' })) return; await fb.deleteDoc(ref('wow_apply', a.id)); await logDo('Creator form reset', showId(a.id)); apps.splice(apps.indexOf(a), 1); toast('They can apply again now'); draw(); refreshBadge(); }) }, 'Allow re-apply');
+    const remove = h('button.btn.small.bad', { onclick: act(async () => { if (!await ask({ title: 'Remove Creator access?', yes: 'Remove', danger: true })) return; await revoke('creators', a.id); isCreator.delete(a.id); a.status = 'denied'; toast('Removed'); draw(); }) }, 'Remove access');
     return h('div.card.stack', {}, h('div.row', {}, avatar(a.name), h('div.grow', {}, h('div.name', {}, a.name || 'Player'), h('div.faint.mono', {}, `${showId(a.id)} · ${whenText(a.at)}`)), h('span.tag', { class: { pending: 'y', approved: 'g', denied: 'r' }[st] }, st)),
       h('ul.answers', {}, QUESTIONS.map((q, i) => h('li', {}, h('small', {}, q), h('b', {}, a[`q${i + 1}`] || '-')))),
       st === 'pending' ? h('div.row', {}, h('div.grow', { style: 'display:grid' }, yes), h('div.grow', { style: 'display:grid' }, no)) : h('div.row', {}, st === 'approved' ? remove : yes, st === 'denied' ? again : null));
   }
   draw();
-  v.replaceChildren(head('Creator Forms', 'Kisne form bhara, kya jawab diye. Approve dabate hi usko Creator mode mil jata hai aur notification jata hai.'), tabs, grid);
+  v.replaceChildren(head('Creator Forms', 'Who applied and what they answered. APPROVE gives them Creator mode at once and notifies them.'), tabs, grid);
 }
 
 // ------------------------------------------------------------------ players
@@ -467,28 +504,28 @@ async function players(v, live, onLeave) {
   let stopView = [];   // the listeners of what is on screen: the recent list, or one player
   const stopAll = () => { stopView.forEach(x => x()); stopView = []; };
   onLeave(stopAll);
-  const input = h('input', { placeholder: 'Player ID ya naam', 'aria-label': 'Search player', onkeydown: e => { if (e.key === 'Enter') find(); } });
+  const input = h('input', { placeholder: 'Player ID or name', 'aria-label': 'Search player', onkeydown: e => { if (e.key === 'Enter') find(); } });
   const out = h('div', {}, loading());
   const find = act(async () => {
     const text = input.value.trim(); if (!text) return showRecent();
     out.replaceChildren(loading());
     const digits = text.replace(/\s/g, '');
     if (/^\d+$/.test(digits)) {
-      if (!ID_RE.test(digits)) { out.replaceChildren(h('div.note.warn', {}, 'Player ID 8 number ki hoti hai.')); return; }
+      if (!ID_RE.test(digits)) { out.replaceChildren(h('div.note.warn', {}, 'A Player ID has 8 digits.')); return; }
       const s = await fb.getDoc(ref('users', digits));
-      if (!s.exists()) { out.replaceChildren(h('div.card', {}, empty('Is ID ka koi player nahi mila.'))); return; }
+      if (!s.exists()) { out.replaceChildren(h('div.card', {}, empty('No player with this ID.'))); return; }
       return open({ id: s.id, ...s.data() });
     }
     const rows = await docs(fb.query(col('users'), fb.orderBy('name'), fb.startAt(text), fb.endAt(`${text}`), fb.limit(30)));
-    out.replaceChildren(h('div.card', {}, rows.length ? listOf(rows) : empty('Is naam se koi nahi mila. Naam capital/small letters sahit same likho.')));
+    out.replaceChildren(h('div.card', {}, rows.length ? listOf(rows) : empty('Nobody found with this name. Names must match capital and small letters exactly.')));
   });
   const onlineNow = u => u.state !== 'off' && Math.floor(Date.now() / 1000) - Number(u.seen || 0) <= 100;
-  const listOf = rows => h('div.list', {}, rows.map(u => h('div.item', {}, h('span.dot', { class: onlineNow(u) ? 'on' : '' }), avatar(u.name), h('div.grow', {}, h('div.name', {}, u.name || 'Player'), h('div.faint.mono', {}, showId(u.id))), h('span.tag', {}, `Lv ${u.level || '-'}`), onlineNow(u) ? h('span.tag.g', {}, u.state === 'race' ? 'racing' : 'online') : h('span.faint', {}, seenText(u.seen)), h('button.btn.small', { onclick: act(() => open(u)) }, 'Open'))));
+  const listOf = rows => h('div.list', {}, rows.map(u => h('div.item', {}, h('span.dot', { class: onlineNow(u) ? 'on' : '' }), avatar(u.name), h('div.grow', {}, h('div.name', {}, nameOf(u.id, u.name)), h('div.faint.mono', {}, showId(u.id))), h('span.tag', {}, `Lv ${u.level || '-'}`), onlineNow(u) ? h('span.tag.g', {}, u.state === 'race' ? 'racing' : 'online') : h('span.faint', {}, seenText(u.seen)), h('button.btn.small', { onclick: act(() => open(u)) }, 'Open'))));
   async function showRecent() {
     stopAll();
     let rows = [];
-    const draw = () => { if (live()) out.replaceChildren(h('div.card.stack', {}, h('div.row.between', {}, h('h2', {}, 'Recently active'), h('span.livepill.small', {}, h('i'), 'LIVE')), rows.length ? listOf(rows) : empty('Abhi koi player nahi.'))); };
-    stopView.push(fb.onSnapshot(fb.query(col('users'), fb.orderBy('seen', 'desc'), fb.limit(40)), snap => { rows = snap.docs.map(d => ({ id: d.id, ...d.data() })); draw(); }, e => out.replaceChildren(h('div.note.danger', {}, friendly(e)))));
+    const draw = () => { if (live()) out.replaceChildren(h('div.card.stack', {}, h('div.row.between', {}, h('h2', {}, 'Recently active'), h('span.livepill.small', {}, h('i'), 'LIVE')), rows.length ? listOf(rows) : empty('No players yet.'))); };
+    stopView.push(fb.onSnapshot(fb.query(col('users'), fb.orderBy('seen', 'desc'), fb.limit(40)), snap => { rows = snap.docs.map(d => ({ id: d.id, ...d.data() })); rows.forEach(r => learn(r.id, r)); draw(); }, e => out.replaceChildren(h('div.note.danger', {}, friendly(e)))));
     const tick = setInterval(draw, 5000); stopView.push(() => clearInterval(tick));
   }
   async function open(u) {
@@ -504,7 +541,7 @@ async function players(v, live, onLeave) {
     stopView.push(fb.onSnapshot(ref('users', u.id), snap => { if (snap.exists()) { Object.assign(u, snap.data()); drawLiveFields(); } }, console.warn));
     stopView.push(fb.onSnapshot(ref('stats_players', u.id), snap => {
       if (!live()) return;
-      if (!snap.exists()) { statsBox.replaceChildren(h('p.faint', {}, 'Is player ka game stats abhi nahi aaya (purana game version).')); return; }
+      if (!snap.exists()) { statsBox.replaceChildren(h('p.faint', {}, 'No game stats from this player yet (older game version).')); return; }
       const x = snap.data();
       statsBox.replaceChildren(stat('Country', `${flag(x.country)} ${countryName(x.country)}`), stat('Time played', hours(x.seconds)), stat('Races', num(x.races || 0)), stat('Sessions', num(x.sessions || 0)),
         stat('Ads seen', `${num(x.ads || 0)} (R ${num(x.rewarded || 0)} · I ${num(x.interstitial || 0)} · B ${num(x.banner || 0)} · N ${num(x.native || 0)})`), stat('Game version', x.version ? `v${x.version}` : '-'),
@@ -512,17 +549,17 @@ async function players(v, live, onLeave) {
     }, console.warn));
     const tick = setInterval(drawLiveFields, 5000); stopView.push(() => clearInterval(tick));
     out.replaceChildren(h('div.card.stack', {},
-      h('div.row', {}, avatar(u.name, image), h('div.grow', {}, h('h2', {}, u.name || 'Player'), h('div.faint.mono', {}, `ID ${showId(u.id)}`)), isC ? h('span.tag.p', {}, 'Creator') : null, isP ? h('span.tag.y', {}, 'Partner') : null, banned ? h('span.tag.r', {}, 'Photo banned') : null),
+      h('div.row', {}, avatar(u.name, image), h('div.grow', {}, h('h2', {}, nameOf(u.id, u.name)), h('div.faint.mono', {}, `ID ${showId(u.id)}`)), isC ? h('span.tag.p', {}, 'Creator') : null, isP ? h('span.tag.y', {}, 'Partner') : null, banned ? h('span.tag.r', {}, 'Photo banned') : null),
       liveFields, statsBox,
       h('div.row', {},
         h('button.btn.gold', { onclick: () => go('gift', { id: u.id }) }, icon('gift'), 'Send gift'),
-        h(`button.btn.${isC ? 'bad' : 'go'}`, { onclick: act(async () => { if (!await ask({ title: isC ? 'Creator hatana hai?' : 'Creator banayein?', body: u.name || showId(u.id), danger: isC })) return; await (isC ? revoke : grant)('creators', u.id); toast('Done'); await again(); }) }, isC ? 'Remove Creator' : 'Make Creator'),
-        h(`button.btn.${isP ? 'bad' : 'go'}`, { onclick: act(async () => { if (!await ask({ title: isP ? 'Partner title hatana hai?' : 'Partner title dein?', body: u.name || showId(u.id), danger: isP })) return; await (isP ? revoke : grant)('partners', u.id); toast('Done'); await again(); }) }, isP ? 'Remove Partner' : 'Give Partner title'),
-        image ? h('button.btn', { onclick: act(async () => { if (!await ask({ title: 'Profile photo hatayein?', yes: 'Remove', danger: true })) return; await removePhoto(u.id); toast('Photo hat gayi'); await again(); }) }, 'Remove photo') : null,
-        h('button.btn', { onclick: act(async () => { if (!await ask({ title: banned ? 'Photo ban hatayein?' : 'Photo ban karein?', body: banned ? '' : 'Ye player nayi profile photo nahi laga payega.', danger: !banned })) return; await setPhotoBan(u.id, !banned); toast('Done'); await again(); }) }, banned ? 'Unban photo' : 'Ban photo')),
+        h(`button.btn.${isC ? 'bad' : 'go'}`, { onclick: act(async () => { if (!await ask({ title: isC ? 'Remove Creator?' : 'Make Creator?', body: u.name || showId(u.id), danger: isC })) return; await (isC ? revoke : grant)('creators', u.id); toast('Done'); await again(); }) }, isC ? 'Remove Creator' : 'Make Creator'),
+        h(`button.btn.${isP ? 'bad' : 'go'}`, { onclick: act(async () => { if (!await ask({ title: isP ? 'Remove the Partner title?' : 'Give the Partner title?', body: u.name || showId(u.id), danger: isP })) return; await (isP ? revoke : grant)('partners', u.id); toast('Done'); await again(); }) }, isP ? 'Remove Partner' : 'Give Partner title'),
+        image ? h('button.btn', { onclick: act(async () => { if (!await ask({ title: 'Remove the profile photo?', yes: 'Remove', danger: true })) return; await removePhoto(u.id); toast('Photo removed'); await again(); }) }, 'Remove photo') : null,
+        h('button.btn', { onclick: act(async () => { if (!await ask({ title: banned ? 'Lift the photo ban?' : 'Ban profile photos?', body: banned ? '' : 'This player will not be able to set a new profile photo.', danger: !banned })) return; await setPhotoBan(u.id, !banned); toast('Done'); await again(); }) }, banned ? 'Unban photo' : 'Ban photo')),
       h('button.btn.small.ghost', { style: 'justify-self:start', onclick: act(showRecent) }, 'Back to list')));
   }
-  v.replaceChildren(head('Players', 'ID ya naam se koi bhi player dhoondo.'), h('div.card', { style: 'margin-bottom:14px' }, h('div.row', {}, h('div.grow', {}, input), h('button.btn.gold', { onclick: find }, 'Search'))), out);
+  v.replaceChildren(head('Players', 'Find any player by ID or name.'), h('div.card', { style: 'margin-bottom:14px' }, h('div.row', {}, h('div.grow', {}, input), h('button.btn.gold', { onclick: find }, 'Search'))), out);
   const wanted = prefill && prefill.id; prefill = null;
   if (wanted) { input.value = wanted; await find(); } else await showRecent();
 }
@@ -547,12 +584,12 @@ async function rivers(v, live) {
   const rows = await docs(fb.query(col('wow_rivers'), fb.limit(300)));
   if (!live()) return;
   rows.sort((a, b) => Number(b.plays || 0) - Number(a.plays || 0));
-  const search = h('input', { placeholder: 'River ya creator ka naam', 'aria-label': 'Search rivers', oninput: () => draw() });
+  const search = h('input', { placeholder: 'River or creator name', 'aria-label': 'Search rivers', oninput: () => draw() });
   const grid = h('div.grid');
   async function comments(r) {
     const box = h('div', {}, loading()); sheet(`Comments: ${r.title || r.id}`, box);
     const c = await docs(col(`wow_rivers/${r.id}/comments`));
-    box.replaceChildren(c.length ? h('div.list', {}, c.map(x => { const row = h('div.item', {}, h('div.grow', {}, h('div.name', {}, x.name || 'Player'), h('div.muted', { style: 'overflow-wrap:anywhere' }, x.text || '')), h('button.btn.small.bad', { onclick: act(async () => { await fb.deleteDoc(ref('wow_rivers', r.id, 'comments', x.id)); await logDo('Comment deleted', `${r.title}: ${x.text}`); row.remove(); toast('Comment hat gaya'); }) }, 'Delete')); return row; })) : empty('Koi comment nahi.'));
+    box.replaceChildren(c.length ? h('div.list', {}, c.map(x => { const row = h('div.item', {}, h('div.grow', {}, h('div.name', {}, x.name || 'Player'), h('div.muted', { style: 'overflow-wrap:anywhere' }, x.text || '')), h('button.btn.small.bad', { onclick: act(async () => { await fb.deleteDoc(ref('wow_rivers', r.id, 'comments', x.id)); await logDo('Comment deleted', `${r.title}: ${x.text}`); row.remove(); toast('Comment deleted'); }) }, 'Delete')); return row; })) : empty('No comments.'));
   }
   function draw() {
     const q = search.value.trim().toLowerCase();
@@ -562,11 +599,11 @@ async function rivers(v, live) {
       return h('div.card.river', {}, src ? h('img.thumb', { src, alt: '', loading: 'lazy' }) : h('div.thumb'),
         h('div.row.between', {}, h('h3', { style: 'overflow-wrap:anywhere' }, r.title || r.id), h('span.tag.p', {}, riverMode(r.ver))),
         h('div.faint', {}, `by ${r.creator || 'Player'} · ${Number(r.plays || 0)} plays · ${rating} stars`),
-        h('div.row', {}, h('button.btn.small', { onclick: act(() => comments(r)) }, 'Comments'), h('button.btn.small.bad', { onclick: act(async () => { if (!await ask({ title: 'River delete karein?', body: `"${r.title}" sabke liye hamesha ke liye hat jayegi, plays, stars aur comments ke saath.`, yes: 'Delete forever', danger: true, word: 'DELETE' })) return; await deleteRiver(r); rows.splice(rows.indexOf(r), 1); toast('River delete ho gayi'); draw(); }) }, 'Delete')));
-    }) : [h('div.card', { style: 'grid-column:1/-1' }, empty('Koi river nahi mili.'))]));
+        h('div.row', {}, h('button.btn.small', { onclick: act(() => comments(r)) }, 'Comments'), h('button.btn.small.bad', { onclick: act(async () => { if (!await ask({ title: 'Delete this river?', body: `"${r.title}" is removed for everyone, forever, with its plays, stars and comments.`, yes: 'Delete forever', danger: true, word: 'DELETE' })) return; await deleteRiver(r); rows.splice(rows.indexOf(r), 1); toast('River deleted'); draw(); }) }, 'Delete')));
+    }) : [h('div.card', { style: 'grid-column:1/-1' }, empty('No rivers found.'))]));
   }
   draw();
-  v.replaceChildren(head('Rivers', 'Players ki banayi hui rivers.', h('div', { style: 'width:min(300px,100%)' }, search)), grid);
+  v.replaceChildren(head('Rivers', 'Rivers built by players.', h('div', { style: 'width:min(300px,100%)' }, search)), grid);
 }
 
 // ------------------------------------------------------------------ reports
@@ -586,11 +623,11 @@ async function reports(v, live) {
         const rv = await river(r.rid); let cm = null;
         if (r.cid && rv) { const s = await fb.getDoc(ref('wow_rivers', r.rid, 'comments', r.cid)); cm = s.exists() ? s.data() : null; }
         return h('div.item', {}, h('div.grow', {}, h('div.row', {}, h('span.tag.r', {}, r.cid ? 'comment' : 'river'), h('span.name', {}, rv ? rv.title : `${r.rid} (already deleted)`)), r.cid ? h('div.muted', { style: 'overflow-wrap:anywhere' }, cm ? `${cm.name || 'Player'}: ${cm.text}` : 'Comment already deleted') : null, h('div.faint', {}, `reported by ${showId(r.uid || '-')}`)),
-          r.cid && cm ? h('button.btn.small.bad', { onclick: act(async () => { await fb.deleteDoc(ref('wow_rivers', r.rid, 'comments', r.cid)); await dropRiverReport(r); await logDo('Reported comment deleted', cm.text); toast('Comment hat gaya'); draw(); }) }, 'Delete comment') : null,
-          !r.cid && rv ? h('button.btn.small.bad', { onclick: act(async () => { if (!await ask({ title: 'River delete karein?', body: `"${rv.title}" hamesha ke liye hat jayegi.`, yes: 'Delete forever', danger: true, word: 'DELETE' })) return; await deleteRiver(rv); riverCache[r.rid] = null; await dropRiverReport(r); toast('River delete ho gayi'); draw(); }) }, 'Delete river') : null,
-          h('button.btn.small', { onclick: act(async () => { await dropRiverReport(r); await logDo('Report dismissed', r.rid); toast('Report hata di'); draw(); }) }, 'Ignore'));
+          r.cid && cm ? h('button.btn.small.bad', { onclick: act(async () => { await fb.deleteDoc(ref('wow_rivers', r.rid, 'comments', r.cid)); await dropRiverReport(r); await logDo('Reported comment deleted', cm.text); toast('Comment deleted'); draw(); }) }, 'Delete comment') : null,
+          !r.cid && rv ? h('button.btn.small.bad', { onclick: act(async () => { if (!await ask({ title: 'Delete this river?', body: `"${rv.title}" is removed forever.`, yes: 'Delete forever', danger: true, word: 'DELETE' })) return; await deleteRiver(rv); riverCache[r.rid] = null; await dropRiverReport(r); toast('River deleted'); draw(); }) }, 'Delete river') : null,
+          h('button.btn.small', { onclick: act(async () => { await dropRiverReport(r); await logDo('Report dismissed', r.rid); toast('Report dismissed'); draw(); }) }, 'Ignore'));
       }));
-      box.replaceChildren(rows.length ? h('div.list', {}, rows) : empty('Koi report nahi. Sab sahi hai.'));
+      box.replaceChildren(rows.length ? h('div.list', {}, rows) : empty('No reports. All clear.'));
     } else {
       const byTarget = {}; pr.forEach(r => { (byTarget[r.target] ||= []).push(r); });
       const clear = async t => { await inBatches(byTarget[t], (b, x) => b.delete(ref('photo_reports', x.id))); byTarget[t].forEach(x => pr.splice(pr.indexOf(x), 1)); };
@@ -599,14 +636,14 @@ async function reports(v, live) {
         const image = p.exists() ? p.data().pic : '', name = u.exists() ? u.data().name : 'Player';
         return h('div.item', {}, avatar(name, image), h('div.grow', {}, h('div.name', {}, name), h('div.faint.mono', {}, `${showId(t)} · ${byTarget[t].length} report${byTarget[t].length > 1 ? 's' : ''}`), image ? null : h('div.faint', {}, 'Photo already removed')),
           image ? h('button.btn.small', { onclick: () => sheet(`Photo: ${name}`, h('img', { src: pic(image), alt: '', style: 'max-width:100%;border-radius:12px' })) }, 'View') : null,
-          h('button.btn.small.bad', { onclick: act(async () => { if (!await ask({ title: 'Photo hatao aur ban karo?', body: `${name} nayi photo nahi laga payega.`, yes: 'Remove + Ban', danger: true })) return; await removePhoto(t); await setPhotoBan(t, true); await clear(t); toast('Done'); draw(); }) }, 'Remove + Ban'),
-          h('button.btn.small', { onclick: act(async () => { await removePhoto(t); await clear(t); toast('Photo hat gayi'); draw(); }) }, 'Remove'),
-          h('button.btn.small', { onclick: act(async () => { await clear(t); await logDo('Photo report dismissed', showId(t)); toast('Report hata di'); draw(); }) }, 'Ignore'));
+          h('button.btn.small.bad', { onclick: act(async () => { if (!await ask({ title: 'Remove the photo and ban?', body: `${name} will not be able to set a new photo.`, yes: 'Remove + Ban', danger: true })) return; await removePhoto(t); await setPhotoBan(t, true); await clear(t); toast('Done'); draw(); }) }, 'Remove + Ban'),
+          h('button.btn.small', { onclick: act(async () => { await removePhoto(t); await clear(t); toast('Photo removed'); draw(); }) }, 'Remove'),
+          h('button.btn.small', { onclick: act(async () => { await clear(t); await logDo('Photo report dismissed', showId(t)); toast('Report dismissed'); draw(); }) }, 'Ignore'));
       }));
-      box.replaceChildren(rows.length ? h('div.list', {}, rows) : empty('Koi photo report nahi.'));
+      box.replaceChildren(rows.length ? h('div.list', {}, rows) : empty('No photo reports.'));
     }
   }
-  v.replaceChildren(head('Reports', 'Players ne jo report kiya.'), tabs, box);
+  v.replaceChildren(head('Reports', 'What players reported.'), tabs, box);
   await draw();
 }
 
@@ -616,35 +653,35 @@ async function settings(v, live) {
   if (!live()) return;
   const app = appS.exists() ? appS.data() : {}, season = seasonS.exists() ? seasonS.data() : {};
   const input = (val, ph) => h('input', { value: val || '', placeholder: ph || '' });
-  const min = input(app.minVersion, 'Khali = koi force update nahi'), latest = input(app.latestVersion, '1.50'), f = [1, 2, 3].map(i => input(app[`feature${i}`], `Feature ${i}`));
+  const min = input(app.minVersion, 'Empty = no forced update'), latest = input(app.latestVersion, '1.50'), f = [1, 2, 3].map(i => input(app[`feature${i}`], `Feature ${i}`));
   const toLocal = sec => { const d = new Date(Number(sec) * 1000); return isNaN(d) ? '' : new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16); };
   const start = h('input', { type: 'datetime-local', value: season.start ? toLocal(season.start) : '', 'aria-label': 'Season start' });
   const saveApp = act(async () => {
     const m = min.value.trim(), l = latest.value.trim();
-    if (m && !/^\d+(\.\d+)*$/.test(m)) return toast('Version aisa likho: 1.50', true);
-    if (l && !/^\d+(\.\d+)*$/.test(l)) return toast('Version aisa likho: 1.50', true);
-    if (m !== (app.minVersion || '') && m) { if (!await ask({ title: 'Force update lagayein?', body: `Jinke paas version ${m} se purana game hai wo tab tak khel NAHI payenge jab tak update na karein.\n\nPehle pakka karo ki ${m} Google Play pe live hai.`, yes: 'Force update', danger: true, word: 'UPDATE' })) return; }
+    if (m && !/^\d+(\.\d+)*$/.test(m)) return toast('Write the version like 1.50', true);
+    if (l && !/^\d+(\.\d+)*$/.test(l)) return toast('Write the version like 1.50', true);
+    if (m !== (app.minVersion || '') && m) { if (!await ask({ title: 'Force an update?', body: `Players with a version older than ${m} will NOT be able to play until they update.\n\nFirst make sure ${m} is live on Google Play.`, yes: 'Force update', danger: true, word: 'UPDATE' })) return; }
     const data = { minVersion: m, latestVersion: l, feature1: f[0].value.trim(), feature2: f[1].value.trim(), feature3: f[2].value.trim() };
-    await fb.setDoc(ref('config', 'app'), data, { merge: true }); Object.assign(app, data); await logDo('Update settings saved', `min ${m || 'none'}, latest ${l || '-'}`); toast('Save ho gaya');
+    await fb.setDoc(ref('config', 'app'), data, { merge: true }); Object.assign(app, data); await logDo('Update settings saved', `min ${m || 'none'}, latest ${l || '-'}`); toast('Saved');
   });
   const saveSeason = act(async () => {
-    const d = new Date(start.value); if (isNaN(d)) return toast('Date chuno.', true);
-    if (!await ask({ title: 'Season ki date badlein?', body: 'Isse sabka season number aur bache hue din badal jayenge. Galat date se ranking gadbad ho sakti hai.', yes: 'Change', danger: true, word: 'SEASON' })) return;
-    const sec = String(Math.floor(d.getTime() / 1000)); await fb.setDoc(ref('config', 'season'), { start: sec }, { merge: true }); await logDo('Season start changed', whenText(sec)); toast('Save ho gaya');
+    const d = new Date(start.value); if (isNaN(d)) return toast('Pick a date.', true);
+    if (!await ask({ title: 'Change the season date?', body: 'This changes everyone\'s season number and days left. A wrong date can break the rankings.', yes: 'Change', danger: true, word: 'SEASON' })) return;
+    const sec = String(Math.floor(d.getTime() / 1000)); await fb.setDoc(ref('config', 'season'), { start: sec }, { merge: true }); await logDo('Season start changed', whenText(sec)); toast('Saved');
   });
-  v.replaceChildren(head('Game Settings', 'Force update aur ranked season.'), h('div.two', {},
-    h('div.card.stack', {}, h('h2', {}, 'App update'), h('div.note.warn', {}, 'Minimum version ko galat set kiya to players game nahi khol payenge. Version game jaisa hi likho: 1.50 (1.5 alag hota hai).'),
+  v.replaceChildren(head('Game Settings', 'Forced updates and the ranked season.'), h('div.two', {},
+    h('div.card.stack', {}, h('h2', {}, 'App update'), h('div.note.warn', {}, 'A wrong minimum version locks players out of the game. Write the version exactly as the game does: 1.50 (1.5 is different).'),
       h('div.fields', { style: 'grid-template-columns:repeat(auto-fit,minmax(180px,1fr))' }, field('Minimum version (force update)', min), field('Latest version', latest)), f.map((x, i) => field(`What's new ${i + 1}`, x)), h('button.btn.go', { onclick: saveApp }, 'Save')),
-    h('div.card.stack', {}, h('h2', {}, 'Ranked season'), h('p.muted', {}, 'Season 1 kab shuru hua. Har season 60 din ka hai.'), field('Season 1 start', start), h('button.btn.bad', { onclick: saveSeason }, 'Change date'))));
+    h('div.card.stack', {}, h('h2', {}, 'Ranked season'), h('p.muted', {}, 'When Season 1 started. Every season lasts 60 days.'), field('Season 1 start', start), h('button.btn.bad', { onclick: saveSeason }, 'Change date'))));
 }
 
 async function activity(v, live, onLeave) {
   const box = h('div.card', {}, loading());
-  v.replaceChildren(head('Activity Log', 'Panel se jo bhi hua, sab yahan likha rehta hai.', h('span.livepill', {}, h('i'), 'LIVE')), box);
+  v.replaceChildren(head('Activity Log', 'Everything done from this panel.', h('span.livepill', {}, h('i'), 'LIVE')), box);
   onLeave(fb.onSnapshot(fb.query(col('admin_log'), fb.orderBy('at', 'desc'), fb.limit(150)), snap => {
     if (!live()) return;
     const rows = snap.docs.map(d => d.data());
-    box.replaceChildren(rows.length ? h('div.list', {}, rows.map(l => h('div.item', {}, h('div.grow', {}, h('div.name', {}, l.action), h('div.muted', { style: 'overflow-wrap:anywhere' }, l.detail || '')), h('span.faint', {}, whenText(l.at))))) : empty('Abhi kuch nahi hua.'));
+    box.replaceChildren(rows.length ? h('div.list', {}, rows.map(l => h('div.item', {}, h('div.grow', {}, h('div.name', {}, l.action), h('div.muted', { style: 'overflow-wrap:anywhere' }, l.detail || '')), h('span.faint', {}, whenText(l.at))))) : empty('Nothing has happened yet.'));
   }, e => box.replaceChildren(h('div.note.danger', {}, friendly(e)))));
 }
 
@@ -819,7 +856,7 @@ async function analytics(v, live, onLeave) {
 
   const tiles = h('div.stats'), adsBox = h('div.card.stack'), trend = h('div.card.stack'), geo = h('div.card.stack'), top = h('div.card.stack'),
     health = h('div.card.stack'), now = h('div.card.stack'), feed = h('div.card.stack');
-  v.replaceChildren(head('Analytics', 'Game ka poora data, live: har change turant yahan aata hai.', h('div.row', {}, status, stamp)),
+  v.replaceChildren(head('Analytics', 'All the game data, live: every change shows up here the moment it happens.', h('div.row', {}, status, stamp)),
     tiles, h('div.two', { style: 'margin-bottom:16px' }, now, feed), top, h('div.two', { style: 'margin:16px 0' }, trend, adsBox), h('div.two', {}, geo, health));
   [now, feed, top, trend, adsBox, geo, health].forEach(c => c.append(loading()));
 
@@ -832,7 +869,7 @@ async function analytics(v, live, onLeave) {
     if (stopPresence) stopPresence();
     const since = String(nowSec() - 180);
     stopPresence = listen(fb.query(col('users'), fb.where('seen', '>=', since), fb.orderBy('seen', 'desc'), fb.limit(PRESENCE_CAP)), snap => {
-      online.clear(); snap.docs.forEach(d => online.set(d.id, { id: d.id, ...d.data() }));
+      online.clear(); snap.docs.forEach(d => { online.set(d.id, { id: d.id, ...d.data() }); learn(d.id, d.data()); });
       presenceCapped = snap.size >= PRESENCE_CAP;
       play.presenceIn(); drawLive(); drawTopSoon();
     });
@@ -846,18 +883,18 @@ async function analytics(v, live, onLeave) {
     liveTile.b.textContent = presenceCapped && serverLive !== null ? num(serverLive) : num(list.length) + (presenceCapped ? '+' : '');
     liveTile.small.textContent = `${num(racing)} racing · ${num(Math.max(0, list.length - racing))} on home`;
     now.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Playing now'), h('span.tag.g', {}, `${num(shown)} online`)),
-      list.length ? h('div.list.livelist', {}, list.slice(0, 60).map(u => h('button.item.linkrow', { onclick: () => go('players', { id: u.id }) }, h('span.dot.on', { 'aria-hidden': 'true' }), avatar(u.name),
-        h('div.grow', {}, h('div.name', {}, u.name || 'Player'), h('div.faint', {}, u.state === 'race' ? `Racing ${u.river || ''}`.trim() : 'On home screen', ` · Lv ${u.level || '-'}`)),
-        h('span.tag', { class: u.state === 'race' ? 'g' : 'b' }, u.state === 'race' ? 'race' : 'home'), h('span.faint.mono', {}, seenText(u.seen))))) : empty('Abhi koi online nahi.'),
-      ...(list.length > 60 ? [h('p.faint', {}, `+${num(list.length - 60)} aur players online`)] : []));
+      list.length ? h('div.list.livelist', {}, list.slice(0, 60).map(u => h('button.item.linkrow', { onclick: () => go('players', { id: u.id }) }, h('span.dot.on', { 'aria-hidden': 'true' }), avatar(nameOf(u.id, u.name)),
+        h('div.grow', {}, h('div.name', {}, nameOf(u.id, u.name)), h('div.faint', {}, u.state === 'race' ? `Racing ${u.river || ''}`.trim() : 'On home screen', ` · Lv ${levelOf(u.id, u.level)}`)),
+        h('span.tag', { class: u.state === 'race' ? 'g' : 'b' }, u.state === 'race' ? 'race' : 'home'), h('span.faint.mono', {}, seenText(u.seen))))) : empty('Nobody is online right now.'),
+      ...(list.length > 60 ? [h('p.faint', {}, `+${num(list.length - 60)} more players online`)] : []));
   }
 
   // ---------------------------------------------------------------- the totals (counted and summed on the server)
   const tile = (label, c) => { const b = h('b', {}, '-'), small = h('small', {}, ''); return { b, small, el: h('div.stat.flat', { style: `--c:${c}` }, b, h('span', {}, label), small) }; };
   const liveTile = tile('Live now', 'var(--green)'), T = {
-    today: tile('Played today', 'var(--blue)'), month: tile('Played this month', 'var(--pink)'), fresh: tile('New today', '#5ce0d8'), users: tile('Total players', 'var(--gold)'),
-    avg: tile('Avg time today', 'var(--gold)'), races: tile('Races today', 'var(--blue)'), ads: tile('Ads today', 'var(--green)'), hours: tile('Hours today (sab players)', 'var(--pink)'),
-    allHours: tile('Hours all time (sab players)', 'var(--pink)'),
+    today: tile('Played today', 'var(--blue)'), month: tile('Played this month', 'var(--pink)'), fresh: tile('New today', '#22e6ff'), users: tile('Total players', 'var(--gold)'),
+    avg: tile('Avg time today', 'var(--gold)'), races: tile('Races today', 'var(--blue)'), ads: tile('Ads today', 'var(--green)'), hours: tile('Hours today (all players)', 'var(--pink)'),
+    allHours: tile('Hours all time (all players)', 'var(--pink)'),
   };
   T.hours.b.classList.add('mono', 'tick'); T.allHours.b.classList.add('mono', 'tick');
   tiles.replaceChildren(liveTile.el, ...Object.values(T).map(t => t.el));
@@ -894,7 +931,7 @@ async function analytics(v, live, onLeave) {
     const cols = [today, yesterday, week, thisMonth, all];
     adsBox.replaceChildren(h('h2', {}, 'Ads seen'), h('div.scroll', {}, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Type'), ['Today', 'Yesterday', '7 days', 'Month', 'All time'].map(x => h('th.n', {}, x)))),
       h('tbody', {}, [['Rewarded', 'rewarded'], ['Interstitial', 'interstitial'], ['Banner', 'banner'], ['Native Advanced', 'native']].map(([l, k]) => h('tr', {}, h('td', {}, l), cols.map(c => h('td.n.mono', {}, num(c[k] || 0))))), h('tr.total', {}, h('td', {}, 'Total'), cols.map(c => h('td.n.mono', {}, num(adsOf(c)))))))),
-      h('p.faint', {}, 'Game me ad dikhne par count hota hai. Earnings ke liye AdMob hi sahi number hai.'));
+      h('p.faint', {}, 'Counted when the game shows an ad. For earnings, AdMob has the real numbers.'));
     drawTrend();
   }
 
@@ -908,7 +945,7 @@ async function analytics(v, live, onLeave) {
     races: { name: 'Races', whole: true, get: d => d.races, text: num, axis: x => num(Math.round(x)) },
   };
   function drawTrend() {
-    trend.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Last 30 days'), h('span.faint', {}, 'aaj ka bar live hai')),
+    trend.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Last 30 days'), h('span.faint', {}, 'today\'s bar is live')),
       h('div.tabs', { style: 'margin:0' }, Object.entries(METRICS).map(([k, m]) => h('button.tab', { class: metricId === k ? 'on' : '', onclick: () => { metricId = k; drawTrend(); } }, m.name))), days.length ? dayChart(days.slice(-30), METRICS[metricId]) : loading());
   }
 
@@ -920,7 +957,7 @@ async function analytics(v, live, onLeave) {
     for (const ch of snap.docChanges()) {
       if (ch.type === 'removed') continue;
       const u = { id: ch.doc.id, ...ch.doc.data() }, before = was.get(u.id);
-      was.set(u.id, u);
+      was.set(u.id, u); learn(u.id, u);
       if (!feedReady) { events.push({ u, d: null, at: Number(u.lastAt) || 0 }); continue; }
       const d = before ? { seconds: (u.seconds || 0) - (before.seconds || 0), ads: (u.ads || 0) - (before.ads || 0), races: (u.races || 0) - (before.races || 0) } : null;
       events.unshift({ u, d, at: Number(u.lastAt) || nowSec(), fresh: true });
@@ -935,11 +972,13 @@ async function analytics(v, live, onLeave) {
       const bits = [e.d.seconds > 0 ? `+${hours(e.d.seconds)} played` : null, e.d.races > 0 ? `+${e.d.races} race${e.d.races > 1 ? 's' : ''}` : null, e.d.ads > 0 ? `+${e.d.ads} ad${e.d.ads > 1 ? 's' : ''}` : null].filter(Boolean);
       return bits.length ? bits.join(' · ') : 'came back';
     };
-    feed.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Live activity'), h('span.faint', {}, 'game ke reports, aate hi')),
-      events.length ? h('div.list.livelist', {}, events.slice(0, 25).map(e => h('button.item.linkrow', { class: e.fresh ? 'flash' : '', onclick: () => go('players', { id: e.u.id }) }, avatar(e.u.name),
-        h('div.grow', {}, h('div.name', {}, e.u.name || 'Player', ' ', h('span.faint', {}, `${flag(e.u.country)} Lv ${e.u.level || '-'}`)), h('div.faint', {}, what(e))), h('span.faint.mono', {}, seenText(e.at))))) : empty('Abhi data nahi aaya.'));
+    feed.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Live activity'), h('span.faint', {}, 'game reports, as they arrive')),
+      events.length ? h('div.list.livelist', {}, events.slice(0, 25).map(e => h('button.item.linkrow', { class: e.fresh ? 'flash' : '', onclick: () => go('players', { id: e.u.id }) }, avatar(nameOf(e.u.id, online.get(e.u.id)?.name, e.u.name)),
+        h('div.grow', {}, h('div.name', {}, nameOf(e.u.id, online.get(e.u.id)?.name, e.u.name), ' ', h('span.faint', {}, `${flag(e.u.country)} Lv ${levelOf(e.u.id, online.get(e.u.id)?.level, e.u.level)}`)), h('div.faint', {}, what(e))), h('span.faint.mono', {}, seenText(e.at))))) : empty('No data yet.'));
     events.forEach(e => { e.fresh = false; });
   }
+
+  onLeave(onNames(() => { if (!live()) return; drawLive(); drawFeed(); drawTopSoon(); }));
 
   // ---------------------------------------------------------------- top players, live
   // The tabs and the search box are built once; only the rows change, so typing and scrolling are never interrupted.
@@ -948,7 +987,7 @@ async function analytics(v, live, onLeave) {
   const presence = new Map();   // the heartbeat of each player in the table: last seen to the second, online or not, racing where
   let presenceIds = '', presenceStops = [];
   const COLS = [['seconds', 'Hours', u => hours(u.seconds)], ['ads', 'Ads', u => num(u.ads || 0)], ['races', 'Races', u => num(u.races || 0)], ['sessions', 'Sessions', u => num(u.sessions || 0)], ['level', 'Level', u => u.level || '-']];
-  const searchBox = h('input', { type: 'search', placeholder: 'Naam ya ID se dhoondo', 'aria-label': 'Search top players', oninput: e => { search = e.target.value.trim().toLowerCase(); drawTop(); } });
+  const searchBox = h('input', { type: 'search', placeholder: 'Search by name or ID', 'aria-label': 'Search top players', oninput: e => { search = e.target.value.trim().toLowerCase(); drawTop(); } });
   const topInfo = h('p.faint', {}, ''), topScroll = h('div.scroll.tall');
   const shownRow = new Map(), grewAt = new Map();   // what each row's hours have shown (never back) / when its seconds last grew
   let hourCells = [];
@@ -961,6 +1000,7 @@ async function analytics(v, live, onLeave) {
     stopTop = listen(fb.query(col(path), fb.orderBy(sortBy, 'desc'), fb.limit(topN)), snap => {
       const before = new Map((topRows || []).map(r => [r.id, r.seconds]));
       topRows = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      if (period !== 'today') topRows.forEach(r => learn(r.id, r));
       for (const r of topRows) if (before.has(r.id) && before.get(r.id) !== r.seconds) grewAt.set(r.id, nowSec());
       watchPresenceOf(topRows.map(r => r.id));
       drawTop(true);
@@ -970,7 +1010,7 @@ async function analytics(v, live, onLeave) {
     const key = [...ids].sort().join(',');
     if (key === presenceIds) return;
     presenceIds = key; presenceStops.forEach(s => s()); presenceStops = [];
-    for (const part of chunks(ids, 30)) presenceStops.push(listen(fb.query(col('users'), fb.where(fb.documentId(), 'in', part)), snap => { snap.docs.forEach(d => presence.set(d.id, { id: d.id, ...d.data() })); drawTopSoon(); }));
+    for (const part of chunks(ids, 30)) presenceStops.push(listen(fb.query(col('users'), fb.where(fb.documentId(), 'in', part)), snap => { snap.docs.forEach(d => { presence.set(d.id, { id: d.id, ...d.data() }); learn(d.id, d.data()); }); drawTopSoon(); }));
   }
   onLeave(() => presenceStops.forEach(s => s()));
   /** A row's hours now. A day's row has no report time of its own: the player's last report, or when this row last grew. */
@@ -988,8 +1028,8 @@ async function analytics(v, live, onLeave) {
         h('div.tabs', { style: 'margin:0' }, TOP_SIZES.map(n => h('button.tab', { class: topN === n ? 'on' : '', onclick: () => { topN = n; watchTop(); } }, `Top ${n}`)))));
     const tabs = h('div.row.between', {}, h('div.tabs', { style: 'margin:0' }, COLS.filter(([k]) => !(period === 'today' && k === 'level')).map(([k, l]) => h('button.tab', { class: sortBy === k ? 'on' : '', onclick: () => { sortBy = k; watchTop(); } }, `Most ${l.toLowerCase()}`))),
       h('div.row', {}, h('div', { style: 'width:min(240px,100%)' }, searchBox), h('button.btn.small', { onclick: () => {
-        if (!topRows || !topRows.length) return toast('Abhi data nahi aaya.', true);
-        csv([['Rank', 'Player', 'ID', 'Country', 'Hours', 'Ads', 'Races', 'Sessions', 'Level', 'Last seen', 'Online'], ...topRows.map((u, i) => { const p = presence.get(u.id) || {}; return [i + 1, u.name || p.name || 'Player', u.id, countryName(u.country), (rowSeconds(u) / 3600).toFixed(2), u.ads || 0, u.races || 0, u.sessions || 0, u.level || p.level || '', whenText(Math.max(Number(p.seen) || 0, Number(u.lastAt) || 0)), onNow(u.id) ? 'yes' : 'no']; })]);
+        if (!topRows || !topRows.length) return toast('No data yet.', true);
+        csv([['Rank', 'Player', 'ID', 'Country', 'Hours', 'Ads', 'Races', 'Sessions', 'Level', 'Last seen', 'Online'], ...topRows.map((u, i) => { const p = presence.get(u.id) || {}; return [i + 1, nameOf(u.id, p.name, u.name), u.id, countryName(u.country), (rowSeconds(u) / 3600).toFixed(2), u.ads || 0, u.races || 0, u.sessions || 0, levelOf(u.id, p.level, u.level), whenText(Math.max(Number(p.seen) || 0, Number(u.lastAt) || 0)), onNow(u.id) ? 'yes' : 'no']; })]);
       } }, 'Export CSV')));
     top.replaceChildren(head2, tabs, topInfo, topScroll);
     drawTop();
@@ -1003,28 +1043,28 @@ async function analytics(v, live, onLeave) {
   function drawTop(fresh) {
     hourCells = [];
     if (!topRows) { topInfo.textContent = ''; topScroll.replaceChildren(loading()); return; }
-    const shown = topRows.map((u, i) => ({ u, rank: i + 1 })).filter(({ u }) => { const p = presence.get(u.id); return !search || `${u.name || p?.name || ''} ${u.id}`.toLowerCase().includes(search.replace(/\s/g, '')) || String(u.name || p?.name || '').toLowerCase().includes(search); });
+    const shown = topRows.map((u, i) => ({ u, rank: i + 1 })).filter(({ u }) => { const p = presence.get(u.id); const n = nameOf(u.id, p?.name, u.name).toLowerCase(); return !search || u.id.includes(search.replace(/\s/g, '')) || n.includes(search) || n.replace(/\s/g, '').includes(search.replace(/\s/g, '')); });
     const onlineCount = topRows.filter(u => onNow(u.id)).length;
-    topInfo.textContent = `${num(onlineCount)} of these ${num(topRows.length)} players are online now · ${period === 'today' ? 'aaj ka data' : 'all time'} · online players ke hours har second badhte hain, ads aur races game ki report aate hi`;
-    if (!topRows.length) { topScroll.replaceChildren(empty('Abhi data nahi aaya.')); return; }
+    topInfo.textContent = `${num(onlineCount)} of these ${num(topRows.length)} players are online now · ${period === 'today' ? 'today' : 'all time'} · hours of online players tick every second; ads and races update with each game report`;
+    if (!topRows.length) { topScroll.replaceChildren(empty('No data yet.')); return; }
     const body = shown.map(({ u, rank }) => {
       const p = presence.get(u.id) || online.get(u.id) || {}, on = onNow(u.id), seen = Math.max(Number(p.seen) || 0, Number(u.lastAt) || 0);
       const prevRank = rankWas.get(u.id), move = fresh && prevRank && prevRank !== rank ? (prevRank > rank ? h('span.up', { title: `was #${prevRank}` }, '▲') : h('span.down', { title: `was #${prevRank}` }, '▼')) : null;
       const prev = valuesWas.get(u.id), changed = k => fresh && prev && prev[k] !== u[k];
       const cells = COLS.map(([k, , show]) => {
-        const td = h('td.n.mono', { class: changed(k) ? 'flash' : '' }, k === 'level' ? (u.level || p.level || '-') : k === 'seconds' ? rowHours(u) : show(u));
+        const td = h('td.n.mono', { class: changed(k) ? 'flash' : '' }, k === 'level' ? levelOf(u.id, u.level, p.level) : k === 'seconds' ? rowHours(u) : show(u));
         if (k === 'seconds') hourCells.push({ td, u });
         return td;
       });
       return h('tr.link', { tabindex: 0, onclick: () => go('players', { id: u.id }), onkeydown: e => { if (e.key === 'Enter') go('players', { id: u.id }); } },
-        h('td.mono', {}, rank, ' ', move), h('td', {}, h('div.row', { style: 'gap:8px;flex-wrap:nowrap' }, h('span.dot', { class: on ? 'on' : '', title: on ? 'online' : 'offline' }), h('div', {}, h('div.name', {}, u.name || p.name || 'Player'), h('div.faint.mono', {}, showId(u.id))))),
+        h('td.mono', {}, rank, ' ', move), h('td', {}, h('div.row', { style: 'gap:8px;flex-wrap:nowrap' }, h('span.dot', { class: on ? 'on' : '', title: on ? 'online' : 'offline' }), h('div', {}, h('div.name', {}, nameOf(u.id, p.name, u.name)), h('div.faint.mono', {}, showId(u.id))))),
         h('td', {}, `${flag(u.country)} ${countryName(u.country)}`), cells,
         h('td', {}, on ? h('span.tag.g', {}, p.state === 'race' ? `LIVE · racing ${p.river || ''}`.trim() : 'LIVE · home') : h('span.faint', {}, seenText(seen))));
     });
     if (fresh) { rankWas = new Map(topRows.map((u, i) => [u.id, i + 1])); valuesWas = new Map(topRows.map(u => [u.id, { ...u }])); }
     const st = topScroll.scrollTop, sl = topScroll.scrollLeft;
     topScroll.replaceChildren(h('table', {}, h('thead', {}, h('tr', {}, ['#', 'Player', 'Country'].map(x => h('th', {}, x)), COLS.map(([k, l]) => h('th.n', { class: sortBy === k ? 'sorted' : '' }, l)), h('th', {}, 'Last seen'))),
-      h('tbody', {}, body.length ? body : h('tr', {}, h('td', { colspan: 9 }, empty('Is naam se koi nahi.'))))));
+      h('tbody', {}, body.length ? body : h('tr', {}, h('td', { colspan: 9 }, empty('Nobody matches this search.'))))));
     topScroll.scrollTop = st; topScroll.scrollLeft = sl;
   }
 
@@ -1035,8 +1075,8 @@ async function analytics(v, live, onLeave) {
     if (!held) return;
     todayShown = Math.max(todayShown, held.today.seconds + extra); allShown = Math.max(allShown, held.all.seconds + extra);
     T.hours.b.textContent = clockText(todayShown); T.allHours.b.textContent = clockText(allShown);
-    const n = play.playingCount(), sub = n ? `${num(n)} abhi khel rahe` : 'abhi koi nahi khel raha';
-    T.hours.small.textContent = sub; T.allHours.small.textContent = `${num(Math.floor(allShown / 3600))} ghante · shuru se ab tak`;
+    const n = play.playingCount(), sub = n ? `${num(n)} playing now` : 'nobody is playing right now';
+    T.hours.small.textContent = sub; T.allHours.small.textContent = `${num(Math.floor(allShown / 3600))} hours · since launch`;
   }
 
   // ---------------------------------------------------------------- countries and game versions, live
@@ -1053,7 +1093,7 @@ async function analytics(v, live, onLeave) {
     const sum = geoRows.reduce((s, r) => s + r.n, 0), big = geoRows[0]?.n || 1;
     geo.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Countries'), h('span.faint', {}, `${num(geoRows.length)} countries`)),
       h('div.tabs', { style: 'margin:0' }, [['today', 'Today'], ['month', 'This month'], ['all', 'All time']].map(([k, l]) => h('button.tab', { class: geoTab === k ? 'on' : '', onclick: () => { geoTab = k; watchGeo(); } }, l))),
-      geoRows.length ? h('div.meters', {}, geoRows.slice(0, 20).map(r => h('div.meter', {}, h('span.mflag', { 'aria-hidden': 'true' }, flag(r.c)), h('span.mname', {}, countryName(r.c)), h('span.track', {}, h('i', { style: `width:${Math.max(r.n / big * 100, 2)}%` })), h('b.mono', {}, num(r.n)), h('span.faint.mono.pct', {}, `${Math.round(r.n / sum * 100)}%`)))) : empty('Abhi data nahi aaya.'));
+      geoRows.length ? h('div.meters', {}, geoRows.slice(0, 20).map(r => h('div.meter', {}, h('span.mflag', { 'aria-hidden': 'true' }, flag(r.c)), h('span.mname', {}, countryName(r.c)), h('span.track', {}, h('i', { style: `width:${Math.max(r.n / big * 100, 2)}%` })), h('b.mono', {}, num(r.n)), h('span.faint.mono.pct', {}, `${Math.round(r.n / sum * 100)}%`)))) : empty('No data yet.'));
   }
   listen(fb.query(col(`stats_days/${dayKey()}/dims`), fb.limit(300)), snap => {
     versions = snap.docs.filter(d => d.id.startsWith('v_')).map(d => ({ v: d.id.slice(2), n: d.data().n || 0 })).sort((a, b) => b.n - a.n);
@@ -1075,8 +1115,8 @@ async function analytics(v, live, onLeave) {
   }
   function drawHealth() {
     health.replaceChildren(h('h2', {}, 'Players coming back'), h('div.fields', { style: 'grid-template-columns:1fr 1fr' },
-      h('div.mini-stat', {}, h('b', {}, back.d1 === null ? '-' : `${back.d1}%`), h('span', {}, 'Day 1'), h('small', {}, 'kal ke naye players aaj wapas aaye')), h('div.mini-stat', {}, h('b', {}, back.d7 === null ? '-' : `${back.d7}%`), h('span', {}, 'Day 7'), h('small', {}, '7 din pehle ke naye players aaj aaye'))),
-      h('div.lab', {}, 'Game versions today (live)'), versions.length ? h('div.chips', {}, versions.slice(0, 8).map(x => h('span.tag.p', {}, `v${x.v}: ${num(x.n)}`))) : h('p.faint', {}, 'Abhi data nahi aaya.'));
+      h('div.mini-stat', {}, h('b', {}, back.d1 === null ? '-' : `${back.d1}%`), h('span', {}, 'Day 1'), h('small', {}, 'new players from yesterday who came back today')), h('div.mini-stat', {}, h('b', {}, back.d7 === null ? '-' : `${back.d7}%`), h('span', {}, 'Day 7'), h('small', {}, 'new players from 7 days ago who came back today'))),
+      h('div.lab', {}, 'Game versions today (live)'), versions.length ? h('div.chips', {}, versions.slice(0, 8).map(x => h('span.tag.p', {}, `v${x.v}: ${num(x.n)}`))) : h('p.faint', {}, 'No data yet.'));
   }
 
   // ---------------------------------------------------------------- start everything
@@ -1125,8 +1165,8 @@ function areaChart(points, colors, minutes) {
   const x = t => L + (Math.max(t, start) - start) / (end - start) * (W - L - R), y = v => T + (1 - v / top) * (H - T - B);
   const grid = [0, 0.25, 0.5, 0.75, 1].map(f => [svg('line', { x1: L, x2: W - R, y1: y(top * f), y2: y(top * f), class: 'gl' }), svg('text', { x: L - 6, y: y(top * f) + 4, 'text-anchor': 'end' }, Math.round(top * f))]);
   const step = minutes <= 6 ? 1 : minutes <= 15 ? 3 : minutes <= 30 ? 5 : minutes <= 60 ? 10 : 20;
-  const ticks = Array.from({ length: Math.floor(minutes / step) + 1 }, (_, i) => i * step).map(m => svg('text', { x: x(end - m * 60000), y: H - 6, 'text-anchor': m === 0 ? 'end' : m === minutes ? 'start' : 'middle' }, m === 0 ? 'abhi' : m >= 60 && m % 60 === 0 ? `${m / 60}h` : m > 60 ? `${Math.floor(m / 60)}h${m % 60}m` : `${m}m`));
-  if (points.length < 2) return svg('svg', { viewBox: `0 0 ${W} ${H}`, class: 'chartsvg', role: 'img', 'aria-label': 'Online players over time' }, grid, ticks, svg('text', { x: W / 2, y: H / 2, 'text-anchor': 'middle', class: 'wait' }, 'Graph ban raha hai...'));
+  const ticks = Array.from({ length: Math.floor(minutes / step) + 1 }, (_, i) => i * step).map(m => svg('text', { x: x(end - m * 60000), y: H - 6, 'text-anchor': m === 0 ? 'end' : m === minutes ? 'start' : 'middle' }, m === 0 ? 'now' : m >= 60 && m % 60 === 0 ? `${m / 60}h` : m > 60 ? `${Math.floor(m / 60)}h${m % 60}m` : `${m}m`));
+  if (points.length < 2) return svg('svg', { viewBox: `0 0 ${W} ${H}`, class: 'chartsvg', role: 'img', 'aria-label': 'Online players over time' }, grid, ticks, svg('text', { x: W / 2, y: H / 2, 'text-anchor': 'middle', class: 'wait' }, 'Building the graph...'));
   const path = (lo, hi) => {
     const up = points.map(p => `${x(p.t).toFixed(1)},${y(hi(p)).toFixed(1)}`), down = [...points].reverse().map(p => `${x(p.t).toFixed(1)},${y(lo(p)).toFixed(1)}`);
     return `M${up.join('L')}L${down.join('L')}Z`;
@@ -1135,7 +1175,7 @@ function areaChart(points, colors, minutes) {
   const last = points[points.length - 1];
   return svg('svg', { viewBox: `0 0 ${W} ${H}`, class: 'chartsvg', role: 'img', 'aria-label': `Online players: ${tot(last)} now` }, grid, ticks,
     svg('path', { d: path(() => 0, p => p.a), fill: colors[0], 'fill-opacity': 0.55 }), svg('path', { d: path(p => p.a, p => p.a + p.b), fill: colors[1], 'fill-opacity': 0.4 }),
-    svg('path', { d: path(p => p.a + p.b, tot), fill: colors[2] || '#8c5cff', 'fill-opacity': 0.45 }),
+    svg('path', { d: path(p => p.a + p.b, tot), fill: colors[2] || '#a26bff', 'fill-opacity': 0.45 }),
     svg('path', { d: line(tot), fill: 'none', stroke: '#fff', 'stroke-width': 2, 'stroke-linejoin': 'round' }),
     svg('circle', { cx: x(last.t), cy: y(tot(last)), r: 5, class: 'nowdot' }));
 }
@@ -1145,7 +1185,7 @@ function donut(parts, middle, sub) {
   const total = parts.reduce((s, p) => s + p.value, 0), r = 70, c = 2 * Math.PI * r;
   let at = 0;
   const rings = total ? parts.filter(p => p.value > 0).map(p => { const len = p.value / total * c, seg = svg('circle', { cx: 90, cy: 90, r, fill: 'none', stroke: p.color, 'stroke-width': 26, 'stroke-dasharray': `${Math.max(len - 2, 0.5)} ${c}`, 'stroke-dashoffset': -at, transform: 'rotate(-90 90 90)' }); at += len; return seg; })
-    : [svg('circle', { cx: 90, cy: 90, r, fill: 'none', stroke: '#3a2670', 'stroke-width': 26 })];
+    : [svg('circle', { cx: 90, cy: 90, r, fill: 'none', stroke: '#26243d', 'stroke-width': 26 })];
   return h('div.donutwrap', {}, svg('svg', { viewBox: '0 0 180 180', class: 'donut', role: 'img', 'aria-label': parts.map(p => `${p.label} ${p.value}`).join(', ') }, rings,
     svg('text', { x: 90, y: 92, 'text-anchor': 'middle', class: 'dbig' }, middle), svg('text', { x: 90, y: 114, 'text-anchor': 'middle', class: 'dsmall' }, sub || '')),
   h('div.dlegend', {}, parts.map(p => h('div', {}, h('i', { style: `background:${p.color}` }), h('span', {}, p.label), h('b.mono', {}, num(p.value)), h('small', {}, total ? `${Math.round(p.value / total * 100)}%` : '')))));
@@ -1193,25 +1233,26 @@ async function liveBoard(v, live, onLeave) {
 
   const pill = h('span.livepill', {}, h('i'), 'LIVE'), clock = h('b.clock.mono', {}, '');
   const board = h('div.board');
-  const tvBtn = h('button.btn.small', { onclick: () => { if (document.fullscreenElement) document.exitFullscreen(); else board.requestFullscreen?.().catch(() => toast('Is browser me full screen nahi chala.', true)); } }, 'TV mode');
-  v.replaceChildren(head('Live Board', 'Game me abhi kya ho raha hai, graph me. Ye page khula chhod do: sab khud update hota hai.', h('div.row', {}, pill, clock, tvBtn)), board);
+  const tvBtn = h('button.btn.small', { onclick: () => { if (document.fullscreenElement) document.exitFullscreen(); else board.requestFullscreen?.().catch(() => toast('Full screen is not available in this browser.', true)); } }, 'TV mode');
+  v.replaceChildren(head('Live Board', 'What is happening in the game right now. Leave this page open: everything updates by itself.', h('div.row', {}, pill, clock, tvBtn)), board);
 
   // the cards
   const card = (cls, title, why) => { const body = h('div.cbody'); const el = h(`div.card.lcard${cls ? `.${cls}` : ''}`, {}, h('div.ctitle', {}, h('h2', {}, title), why ? h('p.why', {}, why) : null), body); return { el, body }; };
   const heroNum = h('b.heronum', { 'data-v': 0 }, '0'), heroSub = h('div.herosub', {}, '');
-  const hero = card('hero', 'Players online now', 'Line jitni upar, utne zyada log game me. Green = race me, blue = home screen. Purple = jab ye board band tha, game ke minute data se.');
+  const hero = card('hero', 'Players online now', 'The higher the line, the more players in the game. Green = racing, blue = home screen, purple = earlier minutes from the game\'s own data (while this board was closed).');
   hero.el.insertBefore(h('div.herotop', {}, heroNum, heroSub), hero.body);
-  const doing = card('', 'Abhi kya kar rahe hain', 'Online players me se kitne race me hain aur kitne menu me.');
+  const doing = card('', 'What they are doing', 'Of the players online, how many are racing and how many are in the menus.');
   const counters = h('div.counters');
-  const perMin = card('wide', 'Har minute kya hua', 'Har bar ek minute hai. Blue = races shuru hui, gold = ads dekhe. Refresh karne par bhi graph rehta hai.');
-  const rivers = card('', 'Kaunsi river pe race chal rahi', 'Abhi jo race kar rahe hain, wo kis river pe hain.');
-  const levels = card('', 'Online players ke level', 'Abhi online players kis level pe hain: naye (1-10) ya purane.');
-  const ads = card('', 'Aaj ke ads, type ke hisaab se', 'Rewarded aur Interstitial se sabse zyada kamai hoti hai.');
-  const countries = card('', 'Aaj kahan se khel rahe', 'Aaj ke players kis desh se hain.');
-  const versions = card('', 'Game versions (aaj)', 'Kitne players naya version chala rahe hain. Purana zyada ho to update ka notification bhejo.');
-  const ticker = card('wide', 'Abhi abhi', 'Game se aane wali har report, sabse nayi upar.');
-  const played = card('wide.played', 'Sab players ne milke kitna khela', 'Har player ka time jod ke: ek ne 1 ghanta khela, dusre ne 2, to total 3 ghante. Har second badhta hai.');
-  board.replaceChildren(h('div.boardrow.r1', {}, hero.el, doing.el), played.el, counters, perMin.el, h('div.boardrow.r3', {}, rivers.el, levels.el, ads.el), h('div.boardrow.r3', {}, countries.el, versions.el, ticker.el));
+  const perMin = card('wide', 'Minute by minute', 'Each bar is one minute. Blue = races started, gold = ads watched. The graph survives a refresh.');
+  const rivers = card('', 'Rivers being raced', 'Which river each racing player is on right now.');
+  const levels = card('', 'Levels online', 'The levels of the players online now: newcomers (1-10) or veterans.');
+  const ads = card('', 'Ads today, by type', 'Rewarded and Interstitial ads earn the most.');
+  const countries = card('', 'Where they play from', 'The countries of today\'s players.');
+  const versions = card('', 'Game versions today', 'How many players run each version. If many are on an old one, send an update notification.');
+  const ticker = card('wide', 'Just now', 'Every report from the game, newest first.');
+  const nowCard = card('wide', 'Playing now', 'Everyone in the game this minute, by name. Racing players first. Tap a name to open the player.');
+  const played = card('wide.played', 'Total time played by all players', 'Every player\'s time added up: one plays 1 hour, another 2, the total is 3 hours. It ticks every second.');
+  board.replaceChildren(h('div.boardrow.r1', {}, hero.el, doing.el), played.el, counters, perMin.el, h('div.boardrow.r3', {}, rivers.el, levels.el, ads.el), h('div.boardrow.r2', {}, nowCard.el, ticker.el), h('div.boardrow.r2', {}, countries.el, versions.el));
 
   // ---------------------------------------------------------------- presence: who is online, racing where, at what level
   const online = new Map();
@@ -1219,7 +1260,7 @@ async function liveBoard(v, live, onLeave) {
   const watchPresence = () => {
     if (stopPresence) stopPresence();
     stopPresence = listen(fb.query(col('users'), fb.where('seen', '>=', String(nowSec() - 180)), fb.orderBy('seen', 'desc'), fb.limit(PRESENCE_CAP)), snap => {
-      online.clear(); snap.docs.forEach(d => online.set(d.id, { id: d.id, ...d.data() }));
+      online.clear(); snap.docs.forEach(d => { online.set(d.id, { id: d.id, ...d.data() }); learn(d.id, d.data()); });
       if (!presenceReady) { presenceReady = true; sample(); }
       play.presenceIn(); drawPresence();
     });
@@ -1264,26 +1305,39 @@ async function liveBoard(v, live, onLeave) {
     const past = [...server].filter(([t]) => t >= start && t < Date.now() - 60000 && !covered.has(t)).map(([t, k]) => ({ t: t + 30000, a: 0, b: 0, c: k.players }));
     return [...past, ...mine].sort((a, b) => a.t - b.t);
   }
-  const windowTabs = () => h('div.tabs', { style: 'margin:0' }, [[30, '30 min'], [120, '2 ghante']].map(([m, l]) => h('button.tab', { class: windowMin === m ? 'on' : '', onclick: () => { windowMin = m; remember(); drawPresence(); drawMinutes(); } }, l)));
+  const windowTabs = () => h('div.tabs', { style: 'margin:0' }, [[30, '30 min'], [120, '2 hours']].map(([m, l]) => h('button.tab', { class: windowMin === m ? 'on' : '', onclick: () => { windowMin = m; remember(); drawPresence(); drawMinutes(); } }, l)));
   function drawPresence() {
     const l = liveList(), racing = l.filter(u => u.state === 'race'), home = l.length - racing.length;
     rollTo(heroNum, l.length, x => num(Math.round(x)) + (online.size >= PRESENCE_CAP ? '+' : ''));
     const pts = onlinePoints(), peak = pts.length ? Math.max(...pts.map(p => p.a + p.b + (p.c || 0))) : 0;
-    heroSub.replaceChildren(h('span.tag.g', {}, `${num(racing.length)} racing`), h('span.tag.b', {}, `${num(home)} home`), h('span.faint', {}, pts.length > 1 ? `${windowMin === 30 ? '30 min' : '2 ghante'} me sabse zyada: ${num(peak)}` : ''));
+    heroSub.replaceChildren(h('span.tag.g', {}, `${num(racing.length)} racing`), h('span.tag.b', {}, `${num(home)} home`), h('span.faint', {}, pts.length > 1 ? `Peak in the last ${windowMin === 30 ? '30 min' : '2 hours'}: ${num(peak)}` : ''));
     // with no history yet, zoom to what there is; with the game's history, the whole window
     const span = server.size ? windowMin : pts.length ? Math.min(windowMin, Math.max(2, Math.ceil((Date.now() - pts[0].t) / 60000))) : 2;
-    hero.body.replaceChildren(windowTabs(), areaChart(pts, ['#4fd65c', '#42a9ff', '#8c5cff'], span), legend([['#4fd65c', 'Race me'], ['#42a9ff', 'Home screen'], ['#8c5cff', 'Pehle ka (game ka minute data)']]));
-    doing.body.replaceChildren(donut([{ label: 'Race me', value: racing.length, color: '#4fd65c' }, { label: 'Home screen', value: home, color: '#42a9ff' }], num(l.length), 'online'));
+    hero.body.replaceChildren(windowTabs(), areaChart(pts, ['#3dff9a', '#38bdff', '#a26bff'], span), legend([['#3dff9a', 'Racing'], ['#38bdff', 'Home screen'], ['#a26bff', 'Earlier (game minute data)']]));
+    doing.body.replaceChildren(donut([{ label: 'Racing', value: racing.length, color: '#3dff9a' }, { label: 'Home screen', value: home, color: '#38bdff' }], num(l.length), 'online'));
     const byRiver = {}; racing.forEach(u => { const r = u.river || 'Unknown'; byRiver[r] = (byRiver[r] || 0) + 1; });
-    rivers.body.replaceChildren(hbars(Object.entries(byRiver).map(([label, value]) => ({ label, value })).sort((a, b) => b.value - a.value).slice(0, 8), '#4fd65c', 'Abhi koi race nahi kar raha.'));
-    const bands = [['1-10', 1, 10, '#5ce0d8'], ['11-20', 11, 20, '#42a9ff'], ['21-40', 21, 40, '#8c5cff'], ['41-60', 41, 60, '#ff7ac6'], ['61-100', 61, 100, '#ffd23f']];
-    levels.body.replaceChildren(l.length ? hbars(bands.map(([label, lo, hi, color]) => ({ label: `Lv ${label}`, value: l.filter(u => { const x = Number(u.level) || 1; return x >= lo && x <= hi; }).length, color })), '#8c5cff', '') : empty('Abhi koi online nahi.'));
+    rivers.body.replaceChildren(hbars(Object.entries(byRiver).map(([label, value]) => ({ label, value })).sort((a, b) => b.value - a.value).slice(0, 8), '#3dff9a', 'Nobody is racing right now.'));
+    const bands = [['1-10', 1, 10, '#22e6ff'], ['11-20', 11, 20, '#38bdff'], ['21-40', 21, 40, '#a26bff'], ['41-60', 41, 60, '#ff4fd8'], ['61-100', 61, 100, '#ffd23f']];
+    drawNow(l);
+    levels.body.replaceChildren(l.length ? hbars(bands.map(([label, lo, hi, color]) => ({ label: `Lv ${label}`, value: l.filter(u => { const x = Number(u.level) || 1; return x >= lo && x <= hi; }).length, color })), '#a26bff', '') : empty('Nobody is online right now.'));
   }
+
+  function drawNow(l = liveList()) {
+    const list = [...l].sort((a, b) => (b.state === 'race') - (a.state === 'race') || (Number(b.level) || 0) - (Number(a.level) || 0) || nameOf(a.id, a.name).localeCompare(nameOf(b.id, b.name)));
+    const st = nowCard.body.firstChild?.scrollTop || 0;
+    nowCard.body.replaceChildren(list.length ? h('div.list.nowlist', {}, list.slice(0, 80).map(u => { const race = u.state === 'race', c = nameBook.get(u.id)?.country;
+      return h('button.item.linkrow', { onclick: () => go('players', { id: u.id }) }, h('span.dot.on', { 'aria-hidden': 'true' }), avatar(nameOf(u.id, u.name)),
+        h('div.grow', {}, h('div.name', {}, nameOf(u.id, u.name), c ? h('span.faint', {}, ` ${flag(c)}`) : null), h('div.faint', {}, race ? `Racing${u.river ? ` · ${u.river}` : ''}` : 'Home screen', ` · Lv ${levelOf(u.id, u.level)}`)),
+        h('span.tag', { class: race ? 'g' : 'b' }, race ? 'RACE' : 'HOME'), h('span.faint.mono', {}, seenText(u.seen))); }),
+      ...(list.length > 80 ? [h('p.faint', {}, `+${num(list.length - 80)} more online`)] : [])) : empty('Nobody is online right now.'));
+    if (nowCard.body.firstChild) nowCard.body.firstChild.scrollTop = st;
+  }
+  onLeave(onNames(() => { if (live()) { drawNow(); drawTicker(); } }));
 
   // ---------------------------------------------------------------- today's totals, with the hours ticking for everyone online
   const C = {};
   const counter = (key, label, color, sub) => { const b = h('b.cnum.mono', { 'data-v': 0 }, '0'), s = h('small', {}, sub || ''), bar = h('i'); C[key] = { b, s, bar }; return h('div.counter', { style: `--c:${color}` }, h('span.clabel', {}, label), b, h('div.vs', {}, h('span.vstrack', {}, bar), s)); };
-  counters.replaceChildren(counter('hours', 'Aaj kitna khela (sab players)', 'var(--pink)'), counter('players', 'Aaj kitne players aaye', 'var(--blue)'), counter('races', 'Aaj kitni races', '#5ce0d8'), counter('ads', 'Aaj kitne ads dekhe', 'var(--gold)'), counter('fresh', 'Aaj naye players', 'var(--green)'));
+  counters.replaceChildren(counter('hours', 'Played today (all players)', 'var(--pink)'), counter('players', 'Players today', 'var(--blue)'), counter('races', 'Races today', '#22e6ff'), counter('ads', 'Ads watched today', 'var(--gold)'), counter('fresh', 'New players today', 'var(--green)'));
   let today = { ...EMPTY_DAY }, yesterday = null, shownSeconds = savedPlayed, busy = false, again = false, lastRead = 0, soon = null, firstTotals = true;
   async function readTotals() {
     if (busy) { again = true; return; }
@@ -1303,7 +1357,7 @@ async function liveBoard(v, live, onLeave) {
       }
       tickHours(); drawTotals();
       if (playDays.length) { playDays[playDays.length - 1].t = t; drawPlayed(); }
-      ads.body.replaceChildren(donut([{ label: 'Rewarded', value: t.rewarded, color: '#4fd65c' }, { label: 'Interstitial', value: t.interstitial, color: '#ffd23f' }, { label: 'Banner', value: t.banner, color: '#42a9ff' }, { label: 'Native', value: t.native, color: '#ff7ac6' }], num(adsOf(t)), 'ads aaj'));
+      ads.body.replaceChildren(donut([{ label: 'Rewarded', value: t.rewarded, color: '#3dff9a' }, { label: 'Interstitial', value: t.interstitial, color: '#ffd23f' }, { label: 'Banner', value: t.banner, color: '#38bdff' }, { label: 'Native', value: t.native, color: '#ff4fd8' }], num(adsOf(t)), 'ads today'));
     } catch (e) { console.warn(e); } finally { busy = false; if (again) { again = false; setTimeout(readTotals, 3000); } }
   }
   const totalsChanged = () => { if (!soon) soon = setTimeout(() => { soon = null; if (live()) readTotals(); }, Math.max(1500, 8000 - (Date.now() - lastRead))); };
@@ -1313,7 +1367,7 @@ async function liveBoard(v, live, onLeave) {
     if (!yesterday) { c.s.textContent = ''; c.bar.style.width = '0'; return; }
     const was = key === 'hours' ? yesterday.seconds : key === 'ads' ? adsOf(yesterday) : yesterday[key] || 0, pct = was ? Math.round(now / was * 100) : 0;
     c.bar.style.width = `${Math.min(pct, 100)}%`;
-    c.s.textContent = was ? `kal ka ${pct}% (kal: ${key === 'hours' ? hours(was) : num(was)})` : 'kal ka data nahi';
+    c.s.textContent = was ? `${pct}% of yesterday (${key === 'hours' ? hours(was) : num(was)})` : 'no data for yesterday';
   };
   function drawTotals() {
     rollTo(C.players.b, today.players, x => num(Math.round(x))); vsYesterday('players', today.players);
@@ -1327,21 +1381,21 @@ async function liveBoard(v, live, onLeave) {
   let allSeconds = null, allError = false, allShown = savedAll, playDays = [], playRange = 30, playSort = 'new', todayCell = null;
   const dateText = key => new Date(Date.UTC(+key.slice(0, 4), +key.slice(4, 6) - 1, +key.slice(6))).toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
   const hrs = sec => (sec / 3600).toFixed(sec < 36000 ? 1 : 0);
-  const allNum = h('b.allnum.mono', {}, '-'), allSub = h('small.faint', {}, 'Server se jod raha hai...'), liveLine = h('div.playlive', {}, '');
-  const nToday = h('b.mono', {}, '-'), nMonth = h('b.mono', {}, '-'), nRangeLbl = h('span', {}, 'Pichhle 30 din'), nRange = h('b.mono', {}, '-'), nBest = h('b', {}, '-'), nBestSub = h('small', {}, '');
+  const allNum = h('b.allnum.mono', {}, '-'), allSub = h('small.faint', {}, 'Adding up on the server...'), liveLine = h('div.playlive', {}, '');
+  const nToday = h('b.mono', {}, '-'), nMonth = h('b.mono', {}, '-'), nRangeLbl = h('span', {}, 'Last 30 days'), nRange = h('b.mono', {}, '-'), nBest = h('b', {}, '-'), nBestSub = h('small', {}, '');
   const rangeTabs = h('div.tabs', { style: 'margin:0' }), sortTabs = h('div.tabs', { style: 'margin:0' }), chartBox = h('div', {}, loading()), listScroll = h('div.scroll.daylist');
   played.body.replaceChildren(
     h('div.playtop', {},
-      h('div.allbox', {}, h('span.clabel', {}, 'Shuru se ab tak, sab players ka total'), allNum, allSub, liveLine),
+      h('div.allbox', {}, h('span.clabel', {}, 'Since launch, all players together'), allNum, allSub, liveLine),
       h('div.minis', {},
-        h('div.mini', {}, h('span', {}, 'Aaj'), nToday),
-        h('div.mini', {}, h('span', {}, 'Is mahine'), nMonth),
+        h('div.mini', {}, h('span', {}, 'Today'), nToday),
+        h('div.mini', {}, h('span', {}, 'This month'), nMonth),
         h('div.mini', {}, nRangeLbl, nRange),
-        h('div.mini.best', {}, h('span', {}, 'Sabse zyada kis din'), nBest, nBestSub))),
-    h('div.row.between', {}, h('h3', { style: 'margin:0' }, 'Din ke hisaab se'), rangeTabs),
+        h('div.mini.best', {}, h('span', {}, 'Busiest day'), nBest, nBestSub))),
+    h('div.row.between', {}, h('h3', { style: 'margin:0' }, 'Day by day'), rangeTabs),
     chartBox,
-    legend([['#ffd23f', 'Sabse zyada khela'], ['#4fd65c', 'Aaj (live)'], ['#ff7ac6', 'Baaki din']]),
-    h('details.datatable', { open: true }, h('summary', {}, 'Date wise list'), h('div.row', { style: 'margin:8px 0' }, sortTabs), listScroll));
+    legend([['#ffd23f', 'Busiest day'], ['#3dff9a', 'Today (live)'], ['#ff4fd8', 'Other days']]),
+    h('details.datatable', { open: true }, h('summary', {}, 'List by date'), h('div.row', { style: 'margin:8px 0' }, sortTabs), listScroll));
   async function readPlayDays() {
     const keys = Array.from({ length: 30 }, (_, i) => dayKey(29 - i));   // finished days come from this browser's cache after the first time
     const got = await Promise.all(keys.map(k => k === dayKey() ? Promise.resolve(today) : dayTotals(k, k >= dayKey(1)).catch(() => ({ ...EMPTY_DAY }))));
@@ -1362,43 +1416,43 @@ async function liveBoard(v, live, onLeave) {
       const v = val(d), best = i === bestAt, today_ = d.key === dayKey(), bw = slot * 0.7, x0 = L + i * slot + slot * 0.15;
       const label = new Date(Date.UTC(+d.key.slice(0, 4), +d.key.slice(4, 6) - 1, +d.key.slice(6))).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', timeZone: 'UTC' });
       return svg('g', {}, svg('title', {}, `${dateText(d.key)}: ${hours(Math.round(v * 3600))} · ${num(d.t.players)} players`),
-        v > 0 ? svg('rect', { x: x0, y: y(v), width: bw, height: H - B - y(v), rx: 3, fill: best ? '#ffd23f' : today_ ? '#4fd65c' : '#ff7ac6', 'fill-opacity': best || today_ ? 1 : 0.75 }) : null,
+        v > 0 ? svg('rect', { x: x0, y: y(v), width: bw, height: H - B - y(v), rx: 3, fill: best ? '#ffd23f' : today_ ? '#3dff9a' : '#ff4fd8', 'fill-opacity': best || today_ ? 1 : 0.75 }) : null,
         best || (n <= 7 && v > 0) ? svg('text', { x: x0 + bw / 2, y: y(v) - 6, 'text-anchor': 'middle', class: best ? 'bestlbl' : '' }, `${hrs(v * 3600)}h`) : null,
-        best || n <= 7 || (i % 3 === (n - 1) % 3 && Math.abs(i - bestAt) > 1) ? svg('text', { x: x0 + bw / 2, y: H - B + 15, 'text-anchor': 'middle', class: best ? 'bestlbl' : '' }, today_ ? 'Aaj' : label) : null);
+        best || n <= 7 || (i % 3 === (n - 1) % 3 && Math.abs(i - bestAt) > 1) ? svg('text', { x: x0 + bw / 2, y: H - B + 15, 'text-anchor': 'middle', class: best ? 'bestlbl' : '' }, today_ ? 'Today' : label) : null);
     });
     return svg('svg', { viewBox: `0 0 ${W} ${H}`, class: 'chartsvg', role: 'img', 'aria-label': 'Hours played each day' }, grid, bars);
   }
   const tabsInto = (box, items, now, set) => box.replaceChildren(...items.map(([k, l]) => h('button.tab', { class: now === k ? 'on' : '', onclick: () => { set(k); drawPlayed(); } }, l)));
   /** The numbers only: every second. */
   function drawPlayedNums() {
-    if (allSeconds === null) { allNum.textContent = '-'; allSub.textContent = allError ? 'Server se total nahi mila. Internet check karo, thodi der me khud try karega.' : 'Server se jod raha hai...'; }
-    else { allNum.textContent = clockText(allShown); allSub.textContent = `${num(Math.floor(allShown / 3600))} ghante · har player ka time jod ke`; }
+    if (allSeconds === null) { allNum.textContent = '-'; allSub.textContent = allError ? 'Could not get the total from the server. Check the internet; it retries by itself.' : 'Adding up on the server...'; }
+    else { allNum.textContent = clockText(allShown); allSub.textContent = `${num(Math.floor(allShown / 3600))} hours · every player's time added up`; }
     const n = play.playingCount();
     liveLine.className = n ? 'playlive on' : 'playlive';
-    liveLine.textContent = n ? `${num(n)} ${n === 1 ? 'player' : 'players'} abhi khel ${n === 1 ? 'raha hai' : 'rahe hain'} · total har second +${num(n)} sec badh raha hai` : 'Abhi koi nahi khel raha, isliye total ruka hai. Koi game kholega to turant badhne lagega.';
+    liveLine.textContent = n ? `${num(n)} ${n === 1 ? 'player is' : 'players are'} playing now · the total grows +${num(n)} s every second` : 'Nobody is playing right now, so the total is paused. It moves the moment someone opens the game.';
     nToday.textContent = firstTotals ? '-' : clockText(shownSeconds);
     if (!playDays.length) return;
     const list = playDays.slice(-playRange), best = bestOf(list);
     nMonth.textContent = hours(playDays.filter(d => d.key.slice(0, 6) === dayKey().slice(0, 6)).reduce((s, d) => s + secsOf(d), 0));
-    nRangeLbl.textContent = `Pichhle ${playRange} din`; nRange.textContent = hours(list.reduce((s, d) => s + secsOf(d), 0));
-    nBest.textContent = best ? (best.key === dayKey() ? 'Aaj' : dateText(best.key)) : '-';
+    nRangeLbl.textContent = `Last ${playRange} days`; nRange.textContent = hours(list.reduce((s, d) => s + secsOf(d), 0));
+    nBest.textContent = best ? (best.key === dayKey() ? 'Today' : dateText(best.key)) : '-';
     nBestSub.textContent = best ? `${hours(secsOf(best))} · ${num(best.t.players)} players` : '';
     if (todayCell) todayCell.textContent = hours(shownSeconds);
   }
   /** The bars and the date list: when a report lands, and the bars every half minute so today's grows. */
   function drawPlayed() {
-    tabsInto(rangeTabs, [[7, '7 din'], [30, '30 din']], playRange, k => { playRange = k; });
-    tabsInto(sortTabs, [['new', 'Nayi date pehle'], ['most', 'Sabse zyada pehle']], playSort, k => { playSort = k; });
+    tabsInto(rangeTabs, [[7, '7 days'], [30, '30 days']], playRange, k => { playRange = k; });
+    tabsInto(sortTabs, [['new', 'Newest first'], ['most', 'Most played first']], playSort, k => { playSort = k; });
     if (playDays.length) {
       const list = playDays.slice(-playRange), best = bestOf(list), rows = [...list].sort((a, b) => playSort === 'most' ? secsOf(b) - secsOf(a) : b.key.localeCompare(a.key));
       chartBox.replaceChildren(playBars(list));
       todayCell = null;
       const st = listScroll.scrollTop;
-      listScroll.replaceChildren(h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Date'), h('th.n', {}, 'Total khela'), h('th.n', {}, 'Players'), h('th.n', {}, 'Ek player avg'), h('th.n', {}, 'Races'))),
+      listScroll.replaceChildren(h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Date'), h('th.n', {}, 'Total played'), h('th.n', {}, 'Players'), h('th.n', {}, 'Avg per player'), h('th.n', {}, 'Races'))),
         h('tbody', {}, rows.map(d => {
           const total = h('td.n.mono', {}, hours(secsOf(d)));
           if (d.key === dayKey()) todayCell = total;
-          return h('tr', { class: d === best ? 'besttr' : '' }, h('td', {}, d.key === dayKey() ? `Aaj · ${dateText(d.key)}` : dateText(d.key)), total, h('td.n.mono', {}, num(d.t.players)), h('td.n.mono', {}, hours(d.t.players ? Math.round(secsOf(d) / d.t.players) : 0)), h('td.n.mono', {}, num(d.t.races)));
+          return h('tr', { class: d === best ? 'besttr' : '' }, h('td', {}, d.key === dayKey() ? `Today · ${dateText(d.key)}` : dateText(d.key)), total, h('td.n.mono', {}, num(d.t.players)), h('td.n.mono', {}, hours(d.t.players ? Math.round(secsOf(d) / d.t.players) : 0)), h('td.n.mono', {}, num(d.t.races)));
         }))));
       listScroll.scrollTop = st;
     }
@@ -1422,7 +1476,7 @@ async function liveBoard(v, live, onLeave) {
   listen(fb.query(col('stats_players'), fb.orderBy('lastAt', 'desc'), fb.limit(60)), snap => {
     for (const ch of snap.docChanges()) {
       if (ch.type === 'removed') continue;
-      const u = { id: ch.doc.id, ...ch.doc.data() }, before = was.get(u.id); was.set(u.id, u);
+      const u = { id: ch.doc.id, ...ch.doc.data() }, before = was.get(u.id); was.set(u.id, u); learn(u.id, u);
       if (!ready) { events.push({ u, at: Number(u.lastAt) || 0 }); continue; }
       const d = before ? { seconds: Math.max(0, (u.seconds || 0) - (before.seconds || 0)), ads: Math.max(0, (u.ads || 0) - (before.ads || 0)), races: Math.max(0, (u.races || 0) - (before.races || 0)) } : null;
       events.unshift({ u, d, at: nowSec(), fresh: true });
@@ -1437,26 +1491,26 @@ async function liveBoard(v, live, onLeave) {
     // the game's own count of each minute when it has one (it has every player), else what this board saw
     const firstSeen = Math.min(openedAt, ...[...minutes.keys()], ...(server.size ? [...server.keys()] : []));
     const n = server.size ? windowMin : Math.min(windowMin, Math.max(10, Math.ceil((Date.now() - firstSeen) / 60000) + 1));
-    const buckets = Array.from({ length: n }, (_, i) => { const m = nowM - (n - 1 - i) * 60000, k = server.get(m) || minutes.get(m) || { races: 0, ads: 0 }; return { label: i === n - 1 ? 'abhi' : n - 1 - i >= 60 ? `${Math.floor((n - 1 - i) / 60)}h${(n - 1 - i) % 60 ? (n - 1 - i) % 60 + 'm' : ''}` : `${n - 1 - i}m`, a: k.races, b: k.ads }; });
+    const buckets = Array.from({ length: n }, (_, i) => { const m = nowM - (n - 1 - i) * 60000, k = server.get(m) || minutes.get(m) || { races: 0, ads: 0 }; return { label: i === n - 1 ? 'now' : n - 1 - i >= 60 ? `${Math.floor((n - 1 - i) / 60)}h${(n - 1 - i) % 60 ? (n - 1 - i) % 60 + 'm' : ''}` : `${n - 1 - i}m`, a: k.races, b: k.ads }; });
     for (const m of minutes.keys()) if (m < nowM - KEEP_MS) minutes.delete(m);
     const tot = buckets.reduce((s, k) => ({ a: s.a + k.a, b: s.b + k.b }), { a: 0, b: 0 });
-    perMin.body.replaceChildren(h('div.row', { style: 'gap:18px;margin-bottom:6px' }, h('span.kpi', {}, h('b', { style: 'color:#42a9ff' }, num(tot.a)), ' races'), h('span.kpi', {}, h('b', { style: 'color:#ffd23f' }, num(tot.b)), ' ads'), h('span.faint', {}, `pichhle ${n >= 60 ? `${n / 60} ghante` : `${n} minute`} me`), h('div', { style: 'margin-left:auto' }, windowTabs())),
-      minuteBars(buckets, ['#42a9ff', '#ffd23f'], ['races', 'ads']), legend([['#42a9ff', 'Races'], ['#ffd23f', 'Ads']]));
+    perMin.body.replaceChildren(h('div.row', { style: 'gap:18px;margin-bottom:6px' }, h('span.kpi', {}, h('b', { style: 'color:#38bdff' }, num(tot.a)), ' races'), h('span.kpi', {}, h('b', { style: 'color:#ffd23f' }, num(tot.b)), ' ads'), h('span.faint', {}, `in the last ${n >= 60 ? `${n / 60} hours` : `${n} minutes`}`), h('div', { style: 'margin-left:auto' }, windowTabs())),
+      minuteBars(buckets, ['#38bdff', '#ffd23f'], ['races', 'ads']), legend([['#38bdff', 'Races'], ['#ffd23f', 'Ads']]));
   }
   function drawTicker() {
-    const what = e => !e.d ? `${hours(e.u.seconds)} total khela` : [e.d.seconds > 0 ? `+${hours(e.d.seconds)} khela` : null, e.d.races > 0 ? `+${e.d.races} race` : null, e.d.ads > 0 ? `+${e.d.ads} ad` : null].filter(Boolean).join(' · ') || 'wapas aaya';
-    ticker.body.replaceChildren(events.length ? h('div.list.ticker', {}, events.slice(0, 12).map(e => h('button.item.linkrow', { class: e.fresh ? 'flash' : '', onclick: () => go('players', { id: e.u.id }) }, avatar(e.u.name), h('div.grow', {}, h('div.name', {}, e.u.name || 'Player', ' ', h('span.faint', {}, flag(e.u.country))), h('div.faint', {}, what(e))), h('span.faint.mono', {}, seenText(e.at))))) : empty('Abhi data nahi aaya.'));
+    const what = e => !e.d ? `${hours(e.u.seconds)} played in total` : [e.d.seconds > 0 ? `+${hours(e.d.seconds)} played` : null, e.d.races > 0 ? `+${e.d.races} race${e.d.races > 1 ? 's' : ''}` : null, e.d.ads > 0 ? `+${e.d.ads} ad${e.d.ads > 1 ? 's' : ''}` : null].filter(Boolean).join(' · ') || 'came back';
+    ticker.body.replaceChildren(events.length ? h('div.list.ticker', {}, events.slice(0, 12).map(e => h('button.item.linkrow', { class: e.fresh ? 'flash' : '', onclick: () => go('players', { id: e.u.id }) }, avatar(nameOf(e.u.id, online.get(e.u.id)?.name, e.u.name)), h('div.grow', {}, h('div.name', {}, nameOf(e.u.id, online.get(e.u.id)?.name, e.u.name), ' ', h('span.faint', {}, `${flag(e.u.country)} Lv ${levelOf(e.u.id, online.get(e.u.id)?.level, e.u.level)}`)), h('div.faint', {}, what(e))), h('span.faint.mono', {}, seenText(e.at))))) : empty('No data yet.'));
     events.forEach(e => { e.fresh = false; });
   }
 
   // ---------------------------------------------------------------- countries and versions today
   listen(fb.query(col(`stats_days/${dayKey()}/dims`), fb.limit(300)), snap => {
     const rows = snap.docs.map(d => ({ id: d.id, n: d.data().n || 0 }));
-    countries.body.replaceChildren(hbars(rows.filter(r => r.id.startsWith('c_')).sort((a, b) => b.n - a.n).slice(0, 8).map(r => ({ label: `${flag(r.id.slice(2))} ${countryName(r.id.slice(2))}`, value: r.n })), '#ff7ac6', 'Abhi data nahi aaya.'));
-    const vs = rows.filter(r => r.id.startsWith('v_')).sort((a, b) => b.n - a.n), palette = ['#4fd65c', '#42a9ff', '#ffd23f', '#ff7ac6', '#8c5cff', '#5ce0d8'];
+    countries.body.replaceChildren(hbars(rows.filter(r => r.id.startsWith('c_')).sort((a, b) => b.n - a.n).slice(0, 8).map(r => ({ label: `${flag(r.id.slice(2))} ${countryName(r.id.slice(2))}`, value: r.n })), '#ff4fd8', 'No data yet.'));
+    const vs = rows.filter(r => r.id.startsWith('v_')).sort((a, b) => b.n - a.n), palette = ['#3dff9a', '#38bdff', '#ffd23f', '#ff4fd8', '#a26bff', '#22e6ff'];
     const parts = vs.slice(0, 5).map((r, i) => ({ label: `v${r.id.slice(2)}`, value: r.n, color: palette[i] }));
-    if (vs.length > 5) parts.push({ label: 'Baaki', value: vs.slice(5).reduce((s, r) => s + r.n, 0), color: '#7a6aa8' });
-    versions.body.replaceChildren(vs.length ? donut(parts, vs[0] ? `v${vs[0].id.slice(2)}` : '-', 'sabse zyada') : empty('Abhi data nahi aaya.'));
+    if (vs.length > 5) parts.push({ label: 'Other', value: vs.slice(5).reduce((s, r) => s + r.n, 0), color: '#5b5680' });
+    versions.body.replaceChildren(vs.length ? donut(parts, vs[0] ? `v${vs[0].id.slice(2)}` : '-', 'most used') : empty('No data yet.'));
   });
 
   // ---------------------------------------------------------------- go
@@ -1481,23 +1535,23 @@ async function support(v, live, onLeave) {
   let rows = [], tab = 'open', topic = 'ALL', firstLoad = true;
   const replies = {};
   const tabs = h('div.tabs'), topics = h('div.chips', { style: 'margin-bottom:14px' }), grid = h('div.grid', { style: 'grid-template-columns:repeat(auto-fill,minmax(min(100%,400px),1fr))' });
-  v.replaceChildren(head('Help & Support', 'Players ke messages seedha yahan aate hain. Reply unke game MAIL me jata hai.', h('span.livepill', {}, h('i'), 'LIVE')), tabs, topics, grid);
+  v.replaceChildren(head('Help & Support', 'Players\' messages land here. Your reply goes to their in-game MAIL.', h('span.livepill', {}, h('i'), 'LIVE')), tabs, topics, grid);
   function card(t) {
-    const box = h('textarea', { id: `reply-${t.id}`, rows: 3, maxlength: MAX_MESSAGE, placeholder: 'Apna reply likho...', value: replies[t.id] || '', 'aria-label': 'Reply', oninput: e => { replies[t.id] = e.target.value; } });
+    const box = h('textarea', { id: `reply-${t.id}`, rows: 3, maxlength: MAX_MESSAGE, placeholder: 'Write your reply...', value: replies[t.id] || '', 'aria-label': 'Reply', oninput: e => { replies[t.id] = e.target.value; } });
     const info = [['Player ID', showId(t.uid)], ['Country', `${flag(t.country)} ${countryName(t.country)}`], ['Level', t.level || '-'], ['Game', `v${t.version || '-'}`], ['Phone', t.device || '-'], ['System', t.os || '-'], ['Language', t.language || '-'], ['Hippo Pass', t.pass || '-'], ['Screen', t.screen || '-']];
     const send = act(async () => {
-      const words = box.value.trim(); if (!words) return toast('Reply likho.', true);
+      const words = box.value.trim(); if (!words) return toast('Write a reply.', true);
       const b = fb.writeBatch(db);
       b.set(fb.doc(col('mail')), { to: t.uid, title: 'Reply from Support', message: words.slice(0, MAX_MESSAGE), push: 'Support replied to your message. Open MAIL!', sentAt: fb.serverTimestamp(), sentBy: 'admin' });
       b.update(ref('support', t.id), { status: 'replied', reply: words.slice(0, MAX_MESSAGE), repliedAt: fb.serverTimestamp() });
-      await b.commit(); await logDo('Support reply sent', `${t.name || 'Player'} (${showId(t.uid)})`); delete replies[t.id]; toast('Reply player ke MAIL me chala gaya');
+      await b.commit(); await logDo('Support reply sent', `${t.name || 'Player'} (${showId(t.uid)})`); delete replies[t.id]; toast('Reply sent to the player\'s MAIL');
     });
     const setStatus = (status, msg) => act(async () => { await fb.updateDoc(ref('support', t.id), { status }); await logDo(`Support ${status}`, showId(t.uid)); toast(msg); });
     return h('div.card.stack', {}, h('div.row', {}, avatar(t.name), h('div.grow', {}, h('div.name', {}, t.name || 'Player'), h('div.faint', {}, whenText(t.at))), h('span.tag', { class: TOPIC_TAG[t.topic] || '' }, t.topic || 'OTHER'), h('span.tag', { class: { open: 'y', replied: 'g', closed: '' }[t.status] }, t.status)),
       h('div.ticket', {}, t.message || ''), h('dl.details', {}, info.map(([k, x]) => h('div', {}, h('dt', {}, k), h('dd', {}, x)))),
       t.reply ? h('div.note', {}, h('b', {}, 'Your reply: '), t.reply) : null, t.status !== 'closed' ? box : null,
-      h('div.row', {}, t.status !== 'closed' ? h('button.btn.go', { onclick: send }, t.reply ? 'Send again' : 'Send reply') : null, t.status !== 'closed' ? h('button.btn', { onclick: setStatus('closed', 'Close ho gaya') }, 'Close') : h('button.btn', { onclick: setStatus('open', 'Dobara open') }, 'Reopen'), h('button.btn.small.ghost', { onclick: () => go('players', { id: t.uid }) }, 'Open player'),
-        h('button.btn.small.bad', { 'aria-label': 'Delete message', onclick: act(async () => { if (!await ask({ title: 'Message delete karein?', yes: 'Delete', danger: true })) return; await fb.deleteDoc(ref('support', t.id)); await logDo('Support deleted', showId(t.uid)); toast('Delete ho gaya'); }) }, icon('trash'))));
+      h('div.row', {}, t.status !== 'closed' ? h('button.btn.go', { onclick: send }, t.reply ? 'Send again' : 'Send reply') : null, t.status !== 'closed' ? h('button.btn', { onclick: setStatus('closed', 'Closed') }, 'Close') : h('button.btn', { onclick: setStatus('open', 'Reopened') }, 'Reopen'), h('button.btn.small.ghost', { onclick: () => go('players', { id: t.uid }) }, 'Open player'),
+        h('button.btn.small.bad', { 'aria-label': 'Delete message', onclick: act(async () => { if (!await ask({ title: 'Delete this message?', yes: 'Delete', danger: true })) return; await fb.deleteDoc(ref('support', t.id)); await logDo('Support deleted', showId(t.uid)); toast('Deleted'); }) }, icon('trash'))));
   }
   function draw() {
     const n = k => rows.filter(t => k === 'all' || t.status === k).length;
@@ -1505,7 +1559,7 @@ async function support(v, live, onLeave) {
     topics.replaceChildren(...['ALL', 'BUG', 'PAYMENT', 'ADS', 'ACCOUNT', 'IDEA', 'OTHER'].map(k => h('button.chip', { class: topic === k ? 'ok' : '', onclick: () => { topic = k; draw(); } }, k)));
     const shown = rows.filter(t => (tab === 'all' || t.status === tab) && (topic === 'ALL' || t.topic === topic));
     const focusId = document.activeElement?.id;
-    grid.replaceChildren(...(shown.length ? shown.map(card) : [h('div.card', { style: 'grid-column:1/-1' }, empty(tab === 'open' ? 'Koi naya message nahi.' : 'Yahan kuch nahi.'))]));
+    grid.replaceChildren(...(shown.length ? shown.map(card) : [h('div.card', { style: 'grid-column:1/-1' }, empty(tab === 'open' ? 'No new messages.' : 'Nothing here.'))]));
     if (focusId) document.getElementById(focusId)?.focus();
   }
   grid.replaceChildren(loading());
@@ -1513,7 +1567,7 @@ async function support(v, live, onLeave) {
     if (!live()) return;
     const added = snap.docChanges().filter(c => c.type === 'added').length;
     rows = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-    if (!firstLoad && added) toast('Naya support message aaya!');
+    if (!firstLoad && added) toast('New support message!');
     firstLoad = false; draw(); refreshBadge();
   }, e => { console.error(e); grid.replaceChildren(h('div.note.danger', {}, friendly(e))); });
   onLeave(stop);
