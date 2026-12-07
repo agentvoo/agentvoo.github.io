@@ -1,5 +1,27 @@
-HIPPO ADMIN PANEL - UPDATE v10 (Health, Win Back, Best Time)
-============================================================
+HIPPO ADMIN PANEL - UPDATE v11 (Free Pass)
+==========================================
+
+NEW IN v11: FREE PASS page (menu: MONEY > Free Pass), live
+- Free passes today / last 7 days / last 30 days / all time, and how many players.
+- Passes per player, rewarded ads watched for passes (5 each) and what they earned at your eCPM.
+- Chart of free passes for the last 30 days.
+- Free to paid: how many free-pass players went on to BUY Hippo Pass, how many came back
+  for 2 or more, who took the most.
+- By player: name, ID, passes (in the range), all-time passes, ads watched, first and last
+  pass, level, country, and whether they bought Hippo Pass. Or "Every pass": each pass with
+  its time and number. Today / 7 days / 30 days / All time, search, Export CSV.
+- Player page: that player's free passes.
+
+3 STEPS
+1. RULES CHANGED: publish the new firestore.rules (adds "free_passes"; everything from v8 is
+   still in it): Firebase > Firestore > Rules > paste the whole file > Publish.
+   Never upload firestore.rules to GitHub.
+2. Upload website/js/app.js to GitHub, then Cmd+Shift+R.
+3. Free passes are reported by the new game update (AAB). Passes taken before that update
+   are not known, so the page starts counting from the update.
+
+------------------------------------------------------------------
+v10 (Health, Win Back, Best Time)
 
 NEW IN v10
 - DASHBOARD > HEALTH: checks the game every 5 minutes and warns you in plain words when:

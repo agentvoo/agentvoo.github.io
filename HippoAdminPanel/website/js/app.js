@@ -34,6 +34,7 @@ const ICONS = {
   mail: 'M3 5h18v14H3zM3 6l9 7 9-7',
   gear: 'M12 15a3 3 0 100-6 3 3 0 000 6zM19 12l2-1-2-4-2 1-2-1-1-3H10L9 7 7 8 5 7l-2 4 2 1v2l-2 1 2 4 2-1 2 1 1 3h4l1-3 2-1 2 1 2-4-2-1z',
   log: 'M12 7v5l3 3M12 22a10 10 0 110-20 10 10 0 010 20z',
+  ticket: 'M3 8a2 2 0 002-2h14a2 2 0 002 2v2a2 2 0 000 4v2a2 2 0 00-2 2H5a2 2 0 00-2-2v-2a2 2 0 000-4zM14 6v12',
   back: 'M9 14L4 9l5-5M4 9h11a5 5 0 010 10h-2',
   clock: 'M12 22a10 10 0 110-20 10 10 0 010 20zM12 6v6l4 2',
   coin: 'M12 22a10 10 0 110-20 10 10 0 010 20zM15 8.5c-.6-1-1.7-1.5-3-1.5-1.8 0-3 1-3 2.3 0 3.2 6 1.7 6 4.9 0 1.3-1.3 2.3-3 2.3-1.4 0-2.6-.6-3.2-1.6M12 5.5v1.5M12 17v1.5',
@@ -718,15 +719,111 @@ async function besttime(v, live, onLeave) {
   byHour.replaceChildren(h('h2', {}, 'Average by hour'), h('div.hbars', {}, avg.map((x, hh) => h('div.hbar', {}, h('span.hlabel.mono', {}, hourLabel(hh)), h('span.htrack', {}, h('i', { style: `width:${Math.max(x / top1 * 100, x > 0 ? 1.5 : 0)}%;background:${top.some(([t]) => t === hh) ? 'var(--gold)' : '#71717a'}` })), h('small.mono', { style: 'grid-column:auto' }, x.toFixed(1))))));
 }
 
+// ------------------------------------------------------------------ free pass: HIPPO PASS earned by watching rewarded ads
+// The game writes free_passes/{player}_{ms} each time a player's ads earn a pass (6 hours of HIPPO PASS for 5 rewarded ads).
+async function freepass(v, live, onLeave) {
+  const stops = []; onLeave(() => stops.splice(0).forEach(s => { try { s(); } catch { /* gone */ } }));
+  let rows = [], buyers = new Set(), ecpm = { ...DEFAULT_ECPM }, range = 30, search = '', view = 'players';
+  const tiles = h('div.stats'), chartBox = h('div.card.stack', {}, loading()), convBox = h('div.card.stack', {}, loading()), listBox = h('div.card.stack', {}, loading());
+  v.replaceChildren(head('Free Pass', 'Who took the free HIPPO PASS (5 rewarded ads = 6 hours), how many times, and who went on to buy it. Live.', h('span.livepill', {}, h('i'), 'LIVE')),
+    tiles, h('div.two', { style: 'margin-bottom:16px' }, chartBox, convBox), listBox);
+  const cur = () => ecpm.currency || 'INR';
+  const searchBox = h('input', { type: 'search', placeholder: 'Search name or ID', 'aria-label': 'Search players', oninput: e => { search = e.target.value.trim().toLowerCase(); drawList(); } });
+  const rangeTabs = h('div.tabs', { style: 'margin:0' }), viewTabs = h('div.tabs', { style: 'margin:0' }), listBody = h('div.scroll.tall');
+  listBox.replaceChildren(h('div.row.between', {}, h('div.row', {}, h('h2', {}, 'Players'), viewTabs), h('div.row', {}, rangeTabs, h('div', { style: 'width:min(220px,100%)' }, searchBox),
+    h('button.btn.small', { onclick: () => exportCsv() }, 'Export CSV'))), listBody);
+  const inRange = () => rows.filter(r => range === 0 || Date.now() - r.at <= range * 86400000);
+  function perPlayer(list) {
+    const by = new Map();
+    for (const r of list) {
+      const p = by.get(r.uid) || { uid: r.uid, name: r.name, n: 0, first: r.at, last: r.at, level: r.level, country: r.country, version: r.version, lifetime: 0 };
+      p.n++; p.first = Math.min(p.first, r.at); if (r.at >= p.last) { p.last = r.at; p.level = r.level; p.country = r.country; p.version = r.version; p.name = r.name || p.name; }
+      p.lifetime = Math.max(p.lifetime, Number(r.number) || 0);
+      by.set(r.uid, p);
+    }
+    return [...by.values()].sort((a, b) => b.n - a.n || b.last - a.last);
+  }
+  const match = (uid, name) => !search || `${nameOf(uid, name)} ${uid}`.toLowerCase().includes(search.replace(/\s/g, '')) || nameOf(uid, name).toLowerCase().includes(search);
+  function drawList() {
+    rangeTabs.replaceChildren(...[[1, 'Today'], [7, '7 days'], [30, '30 days'], [0, 'All time']].map(([k, l]) => h('button.tab', { class: range === k ? 'on' : '', onclick: () => { range = k; drawList(); } }, l)));
+    viewTabs.replaceChildren(...[['players', 'By player'], ['log', 'Every pass']].map(([k, l]) => h('button.tab', { class: view === k ? 'on' : '', onclick: () => { view = k; drawList(); } }, l)));
+    const list = range === 1 ? rows.filter(r => String(r.day) === dayKey()) : inRange();
+    if (view === 'players') {
+      const ps = perPlayer(list).filter(p => match(p.uid, p.name));
+      listBody.replaceChildren(ps.length ? h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Player'), h('th.n', {}, 'Passes'), h('th.n', {}, 'All time'), h('th.n', {}, 'Ads watched'), h('th', {}, 'First'), h('th', {}, 'Last'), h('th.n', {}, 'Level'), h('th', {}, 'Country'), h('th', {}, 'Bought pass?'))),
+        h('tbody', {}, ps.slice(0, 500).map(p => h('tr.link', { onclick: () => go('players', { id: p.uid }) },
+          h('td', {}, h('div.name', {}, nameOf(p.uid, p.name)), h('div.faint.mono', {}, showId(p.uid))),
+          h('td.n.mono', {}, h('b', {}, num(p.n))), h('td.n.mono', {}, num(Math.max(p.lifetime, p.n))), h('td.n.mono', {}, num(p.n * 5)),
+          h('td', {}, h('div', {}, whenText(Math.floor(p.first / 1000)))), h('td', {}, h('div', {}, seenText(Math.floor(p.last / 1000)))),
+          h('td.n.mono', {}, p.level || '-'), h('td', {}, `${flag(p.country)} ${countryName(p.country)}`),
+          h('td', {}, buyers.has(p.uid) ? h('span.tag.g', {}, 'BOUGHT') : h('span.faint', {}, 'no')))))) : empty(rows.length ? 'Nobody in this range.' : 'No free passes yet. They appear here the moment a player earns one.'));
+    } else {
+      const ls = list.filter(r => match(r.uid, r.name));
+      listBody.replaceChildren(ls.length ? h('table', {}, h('thead', {}, h('tr', {}, ['When', 'Player', 'Pass no.', 'Level', 'Country', 'Version'].map(x => h('th', {}, x)))),
+        h('tbody', {}, ls.slice(0, 500).map(r => h('tr.link', { onclick: () => go('players', { id: r.uid }) },
+          h('td', {}, h('div', {}, whenText(Math.floor(r.at / 1000))), h('div.faint', {}, seenText(Math.floor(r.at / 1000)))),
+          h('td', {}, h('div.name', {}, nameOf(r.uid, r.name)), h('div.faint.mono', {}, showId(r.uid))),
+          h('td.mono', {}, r.number ? `#${r.number}` : '-'), h('td.mono', {}, r.level || '-'), h('td', {}, `${flag(r.country)} ${countryName(r.country)}`), h('td.mono', {}, r.version ? `v${r.version}` : '-'))))) : empty(rows.length ? 'Nothing in this range.' : 'No free passes yet.'));
+    }
+  }
+  function exportCsv() {
+    if (!rows.length) return toast('No free passes yet.', true);
+    const list = range === 1 ? rows.filter(r => String(r.day) === dayKey()) : inRange();
+    if (view === 'players') csv([['Player', 'ID', 'Passes', 'All time', 'Ads watched', 'First', 'Last', 'Level', 'Country', 'Bought pass'], ...perPlayer(list).map(p => [nameOf(p.uid, p.name), p.uid, p.n, Math.max(p.lifetime, p.n), p.n * 5, whenText(Math.floor(p.first / 1000)), whenText(Math.floor(p.last / 1000)), p.level || '', countryName(p.country), buyers.has(p.uid) ? 'yes' : 'no'])], 'hippo-free-pass-players');
+    else csv([['When', 'Player', 'ID', 'Pass no.', 'Level', 'Country', 'Version'], ...list.map(r => [whenText(Math.floor(r.at / 1000)), nameOf(r.uid, r.name), r.uid, r.number || '', r.level || '', countryName(r.country), r.version || ''])], 'hippo-free-passes');
+  }
+  function drawTop() {
+    const today = rows.filter(r => String(r.day) === dayKey()), d7 = rows.filter(r => Date.now() - r.at <= 7 * 86400000), d30 = rows.filter(r => Date.now() - r.at <= 30 * 86400000);
+    const people = new Set(rows.map(r => r.uid)), people30 = new Set(d30.map(r => r.uid));
+    const perPass = 5 * (Number(ecpm.rewarded) || 0) / 1000;   // what one pass earned in rewarded ads
+    const tile = (label, value, sub, c) => h('div.stat.flat', { style: `--c:${c}` }, h('b', {}, value), h('span', {}, label), sub ? h('small', {}, sub) : null);
+    tiles.replaceChildren(
+      tile('Free passes today', num(today.length), `${num(new Set(today.map(r => r.uid)).size)} players`, 'var(--green)'),
+      tile('Last 7 days', num(d7.length), `${num(new Set(d7.map(r => r.uid)).size)} players`, 'var(--green)'),
+      tile('Last 30 days', num(d30.length), `${num(people30.size)} players`, 'var(--green)'),
+      tile('All time', num(rows.length), `${num(people.size)} players`, 'var(--green)'),
+      tile('Passes per player', people.size ? (rows.length / people.size).toFixed(1) : '-', 'average, all time', 'var(--blue)'),
+      tile('Rewarded ads for passes', num(rows.length * 5), `about ${money(rows.length * perPass, cur())} at your eCPM`, 'var(--gold)'));
+    const keys = Array.from({ length: 30 }, (_, i) => dayKey(29 - i));
+    const days = keys.map(key => ({ key, t: { n: rows.filter(r => String(r.day) === key).length } }));
+    chartBox.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Free passes, last 30 days'), h('span.faint', {}, "today's bar is live")),
+      dayChart(days, { name: 'Free passes', whole: true, get: t => t.n, text: num, axis: x => num(Math.round(x)) }));
+    // from free to paid: of the players who took a free pass, how many bought HIPPO PASS
+    const took = [...people], bought = took.filter(u => buyers.has(u));
+    const again = perPlayer(rows).filter(p => p.n >= 2).length;
+    const box = (label, value, sub) => h('div.mini-stat', {}, h('b', {}, value), h('span', {}, label), sub ? h('small', {}, sub) : null);
+    convBox.replaceChildren(h('h2', {}, 'Free to paid'),
+      h('div.fields', { style: 'grid-template-columns:repeat(auto-fit,minmax(150px,1fr))' },
+        box('Bought HIPPO PASS', took.length ? `${Math.round(bought.length / took.length * 100)}%` : '-', `${num(bought.length)} of ${num(took.length)} free-pass players`),
+        box('Came back for more', took.length ? `${Math.round(again / took.length * 100)}%` : '-', `${num(again)} took 2 or more`),
+        box('Most passes', (() => { const t = perPlayer(rows)[0]; return t ? num(t.n) : '-'; })(), (() => { const t = perPlayer(rows)[0]; return t ? nameOf(t.uid, t.name) : ''; })())),
+      h('p.faint', {}, 'Each free pass is 5 rewarded ads watched in full, then 6 hours of HIPPO PASS. Bought = the player also has a HIPPO PASS purchase.'));
+  }
+  try { const s = await fb.getDoc(ref('config', 'earnings')); if (s.exists()) ecpm = { ...ecpm, ...s.data() }; } catch { /* the defaults */ }
+  if (!live()) return;
+  stops.push(fb.onSnapshot(fb.query(col('purchases'), fb.where('kind', '==', 'pass')), snap => {
+    if (!live()) return; buyers = new Set(snap.docs.map(d => d.data().uid)); drawTop(); drawList();
+  }, () => { buyers = new Set(); }));
+  stops.push(fb.onSnapshot(fb.query(col('free_passes'), fb.orderBy('at', 'desc'), fb.limit(5000)), snap => {
+    if (!live()) return;
+    rows = snap.docs.map(d => { const x = d.data(); learn(x.uid, x); return { id: d.id, ...x, at: Number(x.at) || 0 }; });
+    drawTop(); drawList();
+  }, e => {
+    const msg = /permission/i.test(String(e && (e.code || e.message))) ? 'The new Firestore rules are not published yet. Publish firestore.rules from this update (see UPDATE_GUIDE.txt), then refresh.' : friendly(e);
+    [chartBox, convBox, listBox].forEach(b => b.replaceChildren(h('div.note.warn', {}, msg))); tiles.replaceChildren();
+  }));
+  onLeave(onNames(() => { if (live()) { drawTop(); drawList(); } }));
+}
+
 // ------------------------------------------------------------------ the frame
 const NAV = [
   ['', [['dashboard', 'Dashboard', 'home'], ['live', 'Live Board', 'pulse'], ['analytics', 'Analytics', 'chart'], ['support', 'Help & Support', 'help']]],
   ['SEND', [['gift', 'Send Gift / Mail', 'gift'], ['notify', 'Notification', 'bell'], ['history', 'Sent Mail', 'mail'], ['winback', 'Win Back', 'back'], ['besttime', 'Best Time', 'clock']]],
   ['COMMUNITY', [['forms', 'Creator Forms', 'form'], ['creators', 'Creators', 'star'], ['partners', 'Partners', 'crown'], ['players', 'Players', 'users']]],
-  ['MONEY', [['earnings', 'Earnings', 'coin'], ['purchases', 'Purchases', 'cart']]],
+  ['MONEY', [['earnings', 'Earnings', 'coin'], ['purchases', 'Purchases', 'cart'], ['freepass', 'Free Pass', 'ticket']]],
   ['GAME', [['rivers', 'Rivers', 'river'], ['reports', 'Reports', 'flag'], ['settings', 'Game Settings', 'gear'], ['log', 'Activity Log', 'log']]],
 ];
-const PAGES = { dashboard, live: liveBoard, analytics, support, gift: v => composer(v, false), notify: v => composer(v, true), history, forms, creators: v => people(v, 'creators'), partners: v => people(v, 'partners'), players, rivers, reports, settings, log: activity, purchases, earnings, winback, besttime };
+const PAGES = { dashboard, live: liveBoard, analytics, support, gift: v => composer(v, false), notify: v => composer(v, true), history, forms, creators: v => people(v, 'creators'), partners: v => people(v, 'partners'), players, rivers, reports, settings, log: activity, purchases, earnings, winback, besttime, freepass };
 let view, side, pendingBadge, supportBadge, prefill = null, leaveWork = [];
 function go(page, data) { prefill = data || null; if (location.hash.slice(1) === page) route(); else location.hash = page; }
 function shell() {
@@ -1019,7 +1116,15 @@ async function players(v, live, onLeave) {
     const again = () => open(u);
     const stat = (k, val) => h('div', {}, h('div.faint', {}, k), h('div.name', {}, val));
     // live: the heartbeat (level, last seen, home or racing) and the game's stats report, as they change
-    const liveFields = h('div.fields'), statsBox = h('div.fields'), buysBox = h('div.stack', { style: 'gap:6px' });
+    const liveFields = h('div.fields'), statsBox = h('div.fields'), buysBox = h('div.stack', { style: 'gap:6px' }), freeBox = h('div.stack', { style: 'gap:6px' });
+    stopView.push(fb.onSnapshot(fb.query(col('free_passes'), fb.where('uid', '==', u.id)), snap => {
+      if (!live()) return;
+      const list = snap.docs.map(d => d.data()).sort((a, b) => Number(b.at) - Number(a.at));
+      const most = Math.max(list.length, ...list.map(r => Number(r.number) || 0));
+      freeBox.replaceChildren(h('div.faint', {}, 'Free passes (5 ads each)'), list.length
+        ? h('div.row', { style: 'gap:8px' }, h('span.tag.g', {}, `${num(most)} free pass${most === 1 ? '' : 'es'}`), h('span.faint', {}, `last ${seenText(Math.floor(Number(list[0].at) / 1000))} · ${num(list.length * 5)} ads watched`))
+        : h('div.name', {}, 'None yet'));
+    }, () => freeBox.replaceChildren()));
     stopView.push(fb.onSnapshot(fb.query(col('purchases'), fb.where('uid', '==', u.id)), snap => {
       if (!live()) return;
       const list = snap.docs.map(d => d.data()).sort((a, b) => Number(b.at) - Number(a.at));
@@ -1042,7 +1147,7 @@ async function players(v, live, onLeave) {
     const tick = setInterval(drawLiveFields, 5000); stopView.push(() => clearInterval(tick));
     out.replaceChildren(h('div.card.stack', {},
       h('div.row', {}, avatar(u.name, image), h('div.grow', {}, h('h2', {}, nameOf(u.id, u.name)), h('div.faint.mono', {}, `ID ${showId(u.id)}`)), isC ? h('span.tag.p', {}, 'Creator') : null, isP ? h('span.tag.y', {}, 'Partner') : null, banned ? h('span.tag.r', {}, 'Photo banned') : null),
-      liveFields, statsBox, buysBox,
+      liveFields, statsBox, buysBox, freeBox,
       h('div.row', {},
         h('button.btn.gold', { onclick: () => go('gift', { id: u.id }) }, icon('gift'), 'Send gift'),
         h(`button.btn.${isC ? 'bad' : 'go'}`, { onclick: act(async () => { if (!await ask({ title: isC ? 'Remove Creator?' : 'Make Creator?', body: u.name || showId(u.id), danger: isC })) return; await (isC ? revoke : grant)('creators', u.id); toast('Done'); await again(); }) }, isC ? 'Remove Creator' : 'Make Creator'),
@@ -1238,7 +1343,7 @@ function seenText(sec) {
   const n = Number(sec); if (!n) return 'never';
   const s = Math.max(0, nowSec() - n);
   if (s < 10) return 'just now'; if (s < 60) return `${s}s ago`; if (s < 3600) return `${Math.floor(s / 60)} min ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)} h ago`; return `${Math.floor(s / 86400)} days ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`; const dd = Math.floor(s / 86400); return dd === 1 ? '1 day ago' : `${dd} days ago`;
 }
 const chunks = (list, n) => Array.from({ length: Math.ceil(list.length / n) }, (_, i) => list.slice(i * n, i * n + n));
 function csv(rows, name = 'hippo-top-players') {

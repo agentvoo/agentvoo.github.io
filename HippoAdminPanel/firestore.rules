@@ -241,6 +241,15 @@ service cloud.firestore {
       allow read, delete: if isAdmin();
       allow update: if false;
     }
+    // Free HIPPO PASS (earned with rewarded ads): one document per pass, written once by the game; only the admin panel reads them.
+    match /free_passes/{id} {
+      allow create: if id.matches('^[1-9][0-9]{7}_[0-9]{13}$')
+        && request.resource.data.keys().hasOnly(['uid', 'name', 'at', 'day', 'number', 'ads', 'hours', 'bought', 'country', 'version', 'level'])
+        && request.resource.data.uid == id.split('_')[0] && request.resource.data.at == id.split('_')[1]
+        && request.resource.data.get('name', '').size() <= 40 && request.resource.data.get('version', '').size() <= 12;
+      allow read, delete: if isAdmin();
+      allow update: if false;
+    }
     // Analytics: phones add to their own counters, a limited amount each time, and can't read anyone's; the admin panel reads them.
     function isId(x) { return x.matches('^[1-9][0-9]{7}$'); }
     function before(f) { return resource == null ? 0 : resource.data.get(f, 0); }
