@@ -501,21 +501,49 @@ async function earnings(v, live, onLeave) {
   }
 
   // ---------------------------------------------------------------- by country (all time): every player's ads, plus purchases
+  // Per country, all time. Fast way: counted and summed by Firebase (needs 4 small indexes, links shown once).
+  // Until those exist: a live listener on the most recent 10,000 players, added up here (updates as players play).
+  let geoFixes = [], geoMode = '', geoStop = null;
+  async function serverGeo() {
+    const all = (await fb.getDocs(col('stats_all'))).docs.filter(d => d.id.startsWith('c_')).map(d => ({ c: d.id.slice(2), n: Number(d.data().n) || 0 }))
+      .sort((a, b) => b.n - a.n).slice(0, 30);
+    if (!all.length) return null;   // no country list yet: add them up from the players instead
+    const fixes = new Set(); let failed = false;
+    const groups = await Promise.all(all.map(async ({ c }) => {
+      const q = fb.query(col('stats_players'), fb.where('country', '==', c));
+      const players = await count(q);
+      const sums = await Promise.all(AD_TYPES.map(([k]) => fb.getAggregateFromServer(q, { v: fb.sum(k) }).then(r => r.data().v || 0).catch(e => {
+        failed = true; const u = String(e && e.message || '').match(/https:\/\/console\.firebase\.google\.com\S+/); if (u) fixes.add(u[0].replace(/[).,]+$/, '')); return 0;
+      })));
+      const g = { c, players: players || 0 }; AD_TYPES.forEach(([k], i) => { g[k] = sums[i]; }); return g;
+    }));
+    if (failed) { geoFixes = [...fixes]; return null; }
+    geoFixes = []; return groups;
+  }
+  function listenGeo() {
+    if (geoStop) return;
+    geoMode = 'live';
+    geoStop = fb.onSnapshot(fb.query(col('stats_players'), fb.orderBy('lastAt', 'desc'), fb.limit(10000)), snap => {
+      if (!live()) return;
+      const by = new Map();
+      for (const d of snap.docs) { const x = d.data(), c = x.country || 'XX', g = by.get(c) || { c, players: 0, rewarded: 0, interstitial: 0, banner: 0, native: 0 };
+        g.players++; for (const [k] of AD_TYPES) g[k] += Number(x[k]) || 0; by.set(c, g); }
+      geoData = [...by.values()]; geoCapped = snap.size >= 10000; drawGeo();
+    }, e => geoBox.replaceChildren(h('div.note.danger', {}, friendly(e))));
+    stops.push(() => { if (geoStop) geoStop(); geoStop = null; });
+  }
+  let geoCapped = false;
   async function readGeo() {
-    // per country, counted and summed on the server: a few reads per country whatever the number of players
-    let groups = [];
-    try {
-      const all = (await fb.getDocs(col('stats_all'))).docs.filter(d => d.id.startsWith('c_')).map(d => ({ c: d.id.slice(2), n: Number(d.data().n) || 0 }))
-        .sort((a, b) => b.n - a.n).slice(0, 30);
-      groups = await Promise.all(all.map(async ({ c }) => {
-        const q = fb.query(col('stats_players'), fb.where('country', '==', c));
-        const [players, ...sums] = await Promise.all([count(q), ...AD_TYPES.map(([k]) => fb.getAggregateFromServer(q, { v: fb.sum(k) }).then(r => r.data().v || 0).catch(() => 0))]);
-        const g = { c, players: players || 0 }; AD_TYPES.forEach(([k], i) => { g[k] = sums[i]; }); return g;
-      }));
-    } catch (e) { geoBox.replaceChildren(h('div.note.danger', {}, friendly(e))); return; }
+    if (geoMode === 'live') return;   // the listener keeps it up to date
+    // up to 10,000 players: every player, live and exact. Beyond that: counted by Firebase, refreshed every minute.
+    const everyone = await count(col('stats_players'));
     if (!live()) return;
-    geoData = groups;
-    drawGeo();
+    if (everyone !== null && everyone <= 10000) { listenGeo(); return; }
+    let groups = null;
+    try { groups = await serverGeo(); } catch (e) { console.warn('geo', e); }
+    if (!live()) return;
+    if (!groups) { listenGeo(); return; }
+    geoMode = 'server'; geoData = groups; drawGeo();
   }
   let geoData = null;
   function drawGeo(docs = geoData) {
@@ -528,7 +556,8 @@ async function earnings(v, live, onLeave) {
     for (const r of buys) if (r.restored !== 'yes' && (r.currency || 'INR') === cur()) { const c = r.country || 'XX', g = by.get(c) || { c, players: 0, ads: 0, adE: 0, buys: 0, buyE: 0 }; g.buys++; g.buyE += Number(r.amount) || 0; by.set(c, g); }
     const list = [...by.values()].map(g => ({ ...g, total: g.adE + g.buyE })).sort((a, b) => b.total - a.total);
     const most = Math.max(1, ...list.map(g => g.total));
-    geoBox.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Earnings by country'), h('span.faint', {}, `all time · ${num(docs.reduce((t, g) => t + g.players, 0))} players in the top ${docs.length} countries`)),
+    geoBox.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Earnings by country'), h('span.row', {}, h('span.livepill', {}, h('i'), 'LIVE'), h('span.faint', {}, geoMode === 'live' ? `all time · ${num(docs.reduce((t, g) => t + g.players, 0))} players${geoCapped ? ' (the 10,000 most recent)' : ''}` : `all time · ${num(docs.reduce((t, g) => t + g.players, 0))} players in the top ${docs.length} countries`))),
+      ...(geoMode === 'live' && geoFixes.length ? [h('div.note', {}, h('b', {}, 'Optional, for 10,000+ players: '), 'open each link once and press Create (Firebase builds a small index in a few minutes). Then this table counts every player and reads much less.', h('div.chips', { style: 'margin-top:8px' }, geoFixes.map((u, i) => h('a.btn.small', { href: u, target: '_blank', rel: 'noopener' }, `Create index ${i + 1}`))))] : []),
       list.length ? h('div.scroll', {}, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Country'), ['Players', 'Ads', 'Ad earnings', 'Purchases', 'Purchase earnings', 'Total', 'Per player'].map(x => h('th.n', {}, x)), h('th', {}, ''))),
         h('tbody', {}, list.slice(0, 40).map(g => h('tr', {}, h('td', {}, `${flag(g.c)} ${countryName(g.c)}`), h('td.n.mono', {}, num(g.players)), h('td.n.mono', {}, num(g.ads)), h('td.n.mono', {}, m(g.adE)),
           h('td.n.mono', {}, num(g.buys)), h('td.n.mono', {}, m(g.buyE)), h('td.n.mono', {}, h('b', {}, m(g.total))), h('td.n.mono', {}, g.players ? m(g.total / g.players) : '-'),
@@ -577,6 +606,7 @@ async function earnings(v, live, onLeave) {
     if (!live()) return;
     const t = await dayTotals(dayKey(), true).catch(() => null);
     if (t && days.length && days[days.length - 1].key === dayKey()) { days[days.length - 1].t = t; drawAll(); }
+    if (geoMode === 'server' && !document.hidden) readGeo();
   }, 60000);
   onLeave(() => clearInterval(timer));
 }
