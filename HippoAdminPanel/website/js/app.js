@@ -477,7 +477,16 @@ async function earnings(v, live, onLeave) {
   // ---------------------------------------------------------------- by country (all time): every player's ads, plus purchases
   async function readGeo() {
     let docs = [];
-    try { docs = (await fb.getDocs(fb.query(col('stats_players'), fb.limit(20000)))).docs.map(d => d.data()); } catch (e) { geoBox.replaceChildren(h('div.note.danger', {}, friendly(e))); return; }
+    try {   // in pages of 5,000 (Firestore allows at most 10,000 a query), up to 100,000 players
+      let after = null;
+      for (let page = 0; page < 20; page++) {
+        const q = after ? fb.query(col('stats_players'), fb.orderBy(fb.documentId()), fb.where(fb.documentId(), '>', after), fb.limit(5000)) : fb.query(col('stats_players'), fb.orderBy(fb.documentId()), fb.limit(5000));
+        const snap = await fb.getDocs(q);
+        snap.docs.forEach(d => docs.push(d.data()));
+        if (snap.size < 5000) break;
+        after = snap.docs[snap.docs.length - 1].id;
+      }
+    } catch (e) { geoBox.replaceChildren(h('div.note.danger', {}, friendly(e))); return; }
     if (!live()) return;
     drawGeo(docs);
     geoData = docs;
