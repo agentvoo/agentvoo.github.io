@@ -1,5 +1,24 @@
-HIPPO ADMIN PANEL - UPDATE v9 (Earnings)
-========================================
+HIPPO ADMIN PANEL - UPDATE v10 (Health, Win Back, Best Time)
+============================================================
+
+NEW IN v10
+- DASHBOARD > HEALTH: checks the game every 5 minutes and warns you in plain words when:
+  * players are down 40%+ against the same half hour yesterday,
+  * ads per hour played fall by half, or rewarded / interstitial ads stop (ads not loading),
+  * 40%+ of today's players are on an old version,
+  * no purchase for 3+ days.
+  ALL GOOD when nothing is wrong.
+- SEND > WIN BACK: players who played a lot (1 / 2 / 5 / 10+ hours) and stopped coming
+  (3 / 7 / 14 / 30+ days), with what they spent. Tick players and press "Send a gift":
+  the gift page opens with them, a "We miss you!" mail and 500 Bubbles ready (change
+  anything before sending). Up to 200 players per gift. Export CSV.
+- SEND > BEST TIME: a 7-day, hour-by-hour map of how many players are online (India time),
+  the busiest hours and day, and the best time to send a notification.
+
+To update from v9: upload website/js/app.js to GitHub. Rules are unchanged.
+
+------------------------------------------------------------------
+v9 (Earnings)
 
 NEW IN v9: EARNINGS page (menu: MONEY > Earnings), live
 - Earnings today / last 7 days / last 30 days / this month / all time: ads + purchases.

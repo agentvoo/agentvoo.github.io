@@ -34,6 +34,8 @@ const ICONS = {
   mail: 'M3 5h18v14H3zM3 6l9 7 9-7',
   gear: 'M12 15a3 3 0 100-6 3 3 0 000 6zM19 12l2-1-2-4-2 1-2-1-1-3H10L9 7 7 8 5 7l-2 4 2 1v2l-2 1 2 4 2-1 2 1 1 3h4l1-3 2-1 2 1 2-4-2-1z',
   log: 'M12 7v5l3 3M12 22a10 10 0 110-20 10 10 0 010 20z',
+  back: 'M9 14L4 9l5-5M4 9h11a5 5 0 010 10h-2',
+  clock: 'M12 22a10 10 0 110-20 10 10 0 010 20zM12 6v6l4 2',
   coin: 'M12 22a10 10 0 110-20 10 10 0 010 20zM15 8.5c-.6-1-1.7-1.5-3-1.5-1.8 0-3 1-3 2.3 0 3.2 6 1.7 6 4.9 0 1.3-1.3 2.3-3 2.3-1.4 0-2.6-.6-3.2-1.6M12 5.5v1.5M12 17v1.5',
   cart: 'M3 4h2l2.5 11h11L21 8H7M10 20a1 1 0 100-2 1 1 0 000 2zM18 20a1 1 0 100-2 1 1 0 000 2z',
   chart: 'M4 20V10M10 20V4M16 20v-7M22 20H2', pulse: 'M2 12h4l3-8 4 16 3-8h6', help: 'M3 14v-2a9 9 0 0118 0v2M3 14a2 2 0 012-2h1v7H5a2 2 0 01-2-2zM21 14a2 2 0 00-2-2h-1v7h1a2 2 0 002-2zM18 19c0 2-2 3-5 3', menu: 'M3 6h18M3 12h18M3 18h18', copy: 'M9 9h12v12H9zM5 15H3V3h12v2', trash: 'M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14',
@@ -555,15 +557,176 @@ async function earnings(v, live, onLeave) {
   onLeave(() => clearInterval(timer));
 }
 
+// ------------------------------------------------------------------ health alerts (dashboard)
+// Checks the game's own numbers for trouble and says it in a line: players down against the same half hour yesterday, ads per
+// hour of play falling (ads not loading), many players on an old version, no purchase for days. Nothing to change in the game.
+const minuteKeyIST = ms => { const d = new Date(ms + IST); return `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, '0')}${String(d.getUTCDate()).padStart(2, '0')}${String(d.getUTCHours()).padStart(2, '0')}${String(d.getUTCMinutes()).padStart(2, '0')}`; };
+/** The sum of stats_minutes.players for minute keys from..to (to not included): phones that played, minute by minute. */
+async function minuteSum(fromKey, toKey) {
+  const q = fb.query(col('stats_minutes'), fb.where(fb.documentId(), '>=', `${fromKey}_0`), fb.where(fb.documentId(), '<', `${toKey}_0`));
+  try { return (await fb.getAggregateFromServer(q, { v: fb.sum('players') })).data().v || 0; }
+  catch (e) { console.warn('sum, reading instead', e); const s = await fb.getDocs(q); return s.docs.reduce((t, d) => t + (Number(d.data().players) || 0), 0); }
+}
+async function healthChecks() {
+  const out = [], now = Date.now();
+  // 1. players: the last 30 minutes against the same 30 minutes yesterday
+  try {
+    const end = now - 2 * 60000, start = end - 30 * 60000;
+    const [t, y] = await Promise.all([minuteSum(minuteKeyIST(start), minuteKeyIST(end)), minuteSum(minuteKeyIST(start - 86400000), minuteKeyIST(end - 86400000))]);
+    if (y >= 30 && t < y * 0.6) out.push({ level: 'danger', text: `Players are down ${Math.round((1 - t / y) * 100)}% against this time yesterday.`, hint: 'Check that the game opens and that the servers work. Look at Help & Support for reports.' });
+    else if (y >= 30 && t > y * 1.4) out.push({ level: 'good', text: `Players are up ${Math.round((t / y - 1) * 100)}% against this time yesterday.` });
+  } catch (e) { console.warn(e); }
+  // 2. ads: per hour played today against the last 7 days (per hour, so the time of day does not matter)
+  try {
+    const [today, ...week] = await Promise.all([dayTotals(dayKey(), true), ...Array.from({ length: 7 }, (_, i) => dayTotals(dayKey(i + 1), i === 0).catch(() => ({ ...EMPTY_DAY })))]);
+    const rate = (d, k) => d.seconds > 0 ? (k ? d[k] || 0 : adsOf(d)) / (d.seconds / 3600) : 0;
+    const w = addUp(week), hoursToday = today.seconds / 3600;
+    if (hoursToday >= 1 && rate(w) > 0) {
+      const r = rate(today), avg = rate(w);
+      if (r < avg * 0.5) out.push({ level: 'danger', text: `Ads per hour played fell to ${r.toFixed(1)} (usually ${avg.toFixed(1)}).`, hint: 'Ads may not be loading. Check AdMob for warnings or limits. This costs earnings.' });
+      for (const [k, l] of [['rewarded', 'rewarded'], ['interstitial', 'interstitial']]) {
+        if (hoursToday >= 2 && rate(w, k) >= 1 && !(today[k] > 0)) out.push({ level: 'warn', text: `No ${l} ads shown today (usually ${rate(w, k).toFixed(1)} an hour).`, hint: 'That ad unit may be failing. Check it in AdMob.' });
+      }
+    }
+  } catch (e) { console.warn(e); }
+  // 3. old versions among today's players
+  try {
+    const [snap, conf] = await Promise.all([fb.getDocs(fb.query(col('stats_players'), fb.where('lastDay', '==', Number(dayKey())), fb.limit(5000))), appConfig()]);
+    const vs = snap.docs.map(d => String(d.data().version || '')).filter(Boolean);
+    const newest = [String(conf.latestVersion || ''), ...vs].filter(Boolean).sort((a, b) => verCmp(b, a))[0];
+    const old = vs.filter(x => verCmp(x, newest) < 0).length;
+    if (vs.length >= 20 && old / vs.length > 0.4) out.push({ level: 'warn', text: `${Math.round(old / vs.length * 100)}% of today's players are on a version older than v${newest}.`, hint: 'Send an update notification, or set a minimum version in Game Settings once the new one is live.' });
+  } catch (e) { console.warn(e); }
+  // 4. purchases: none for 3 days (only once purchases are being reported)
+  try {
+    const snap = await fb.getDocs(fb.query(col('purchases'), fb.orderBy('at', 'desc'), fb.limit(1)));
+    if (!snap.empty) {
+      const last = Number(snap.docs[0].data().at) || 0, daysAgo = Math.floor((now - last) / 86400000);
+      if (daysAgo >= 3) out.push({ level: 'warn', text: `No purchase for ${daysAgo} days.`, hint: 'Check that Google Play billing works in the game (try the shop), or run an offer.' });
+    }
+  } catch { /* rules not published yet: nothing to say */ }
+  return out;
+}
+async function drawHealth(box, live) {
+  const checks = await healthChecks();
+  if (!live()) return;
+  const bad = checks.filter(c => c.level !== 'good');
+  box.replaceChildren(h('div.row.between', {}, h('div.row', {}, h('h2', {}, 'Health'), h('span.tag', { class: bad.some(c => c.level === 'danger') ? 'r' : bad.length ? 'y' : 'g' }, bad.some(c => c.level === 'danger') ? 'NEEDS A LOOK' : bad.length ? 'WATCH' : 'ALL GOOD')),
+    h('span.faint', {}, `checked ${new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: 'numeric', minute: '2-digit' })} IST`)),
+    checks.length ? h('div.stack', { style: 'gap:8px' }, checks.map(c => h(`div.note${c.level === 'danger' ? '.danger' : c.level === 'warn' ? '.warn' : ''}`, {}, h('b', {}, c.text), c.hint ? h('div', { style: 'margin-top:2px;opacity:.85' }, c.hint) : null)))
+      : h('p.faint', {}, 'Players, ads, versions and purchases all look normal.'));
+}
+
+// ------------------------------------------------------------------ win back: players who played a lot and stopped
+async function winback(v, live, onLeave) {
+  let minHours = 2, away = 3, buyersOnly = false, rows = [], spent = new Map(), picked = new Set();
+  const controls = h('div.card.stack'), box = h('div.card.stack', {}, loading());
+  v.replaceChildren(head('Win Back', 'Players who played a lot and then stopped coming. Send them a gift to bring them back.'), controls, box);
+  const tabs = (items, now, set) => h('div.tabs', { style: 'margin:0' }, items.map(([k, l]) => h('button.tab', { class: now === k ? 'on' : '', onclick: () => { set(k); load(); } }, l)));
+  function drawControls() {
+    controls.replaceChildren(h('div.row', { style: 'gap:18px' },
+      h('div.stack', { style: 'gap:6px' }, h('span.lab', {}, 'Played at least'), tabs([[1, '1 hour'], [2, '2 hours'], [5, '5 hours'], [10, '10 hours']], minHours, k => { minHours = k; })),
+      h('div.stack', { style: 'gap:6px' }, h('span.lab', {}, 'Away for at least'), tabs([[3, '3 days'], [7, '7 days'], [14, '14 days'], [30, '30 days']], away, k => { away = k; })),
+      h('div.stack', { style: 'gap:6px' }, h('span.lab', {}, 'Who'), tabs([[false, 'Everyone'], [true, 'Buyers only']], buyersOnly, k => { buyersOnly = k; }))));
+  }
+  async function load() {
+    drawControls(); box.replaceChildren(loading());
+    const nowS = nowSec();
+    try {
+      const [snap, buys] = await Promise.all([
+        fb.getDocs(fb.query(col('stats_players'), fb.where('lastAt', '<=', nowS - away * 86400), fb.where('lastAt', '>=', nowS - 90 * 86400), fb.orderBy('lastAt', 'desc'), fb.limit(5000))),
+        fb.getDocs(fb.query(col('purchases'), fb.orderBy('at', 'desc'), fb.limit(5000))).catch(() => null)]);
+      spent = new Map();
+      if (buys) for (const d of buys.docs) { const x = d.data(); if (x.restored === 'yes' && x.kind !== 'pass') continue; const s = spent.get(x.uid) || { amount: 0, cur: x.currency || 'INR', n: 0, pass: false }; s.amount += x.restored === 'yes' ? 0 : Number(x.amount) || 0; s.n++; s.pass = s.pass || x.kind === 'pass'; spent.set(x.uid, s); }
+      rows = snap.docs.map(d => { learn(d.id, d.data()); return { id: d.id, ...d.data() }; })
+        .filter(r => (Number(r.seconds) || 0) >= minHours * 3600 && (!buyersOnly || spent.has(r.id)))
+        .sort((a, b) => (Number(b.seconds) || 0) - (Number(a.seconds) || 0));
+      picked = new Set(rows.slice(0, 200).map(r => r.id));
+    } catch (e) { box.replaceChildren(h('div.note.danger', {}, friendly(e))); return; }
+    if (live()) draw();
+  }
+  function draw() {
+    const sendBtn = h('button.btn.gold', { disabled: !picked.size, onclick: () => {
+      const ids = rows.filter(r => picked.has(r.id)).map(r => r.id).slice(0, 200);
+      go('gift', { id: ids.join(', '), title: 'We miss you!', message: 'The river misses you, hippo! Here is a gift to get you racing again.', bubbles: 500, push: 'We miss you! A gift is waiting in your mail' });
+    } }, icon('gift'), `Send a gift to ${num(Math.min(picked.size, 200))}`);
+    const all = h('input', { type: 'checkbox', checked: rows.length > 0 && rows.slice(0, 200).every(r => picked.has(r.id)), 'aria-label': 'Select the first 200', style: 'width:auto', onchange: e => { picked = new Set(e.target.checked ? rows.slice(0, 200).map(r => r.id) : []); draw(); } });
+    box.replaceChildren(h('div.row.between', {}, h('div', {}, h('h2', {}, `${num(rows.length)} players to win back`), h('p.faint', {}, `Played ${minHours}+ hours, not seen for ${away}+ days (up to 90). A gift goes to 200 players at a time.`)),
+      h('div.row', {}, h('button.btn.small', { onclick: () => { if (!rows.length) return toast('Nobody in this list.', true); csv([['Player', 'ID', 'Hours played', 'Races', 'Level', 'Country', 'Last seen', 'Spent', 'Hippo Pass'], ...rows.map(r => { const s = spent.get(r.id); return [nameOf(r.id, r.name), r.id, ((Number(r.seconds) || 0) / 3600).toFixed(1), r.races || 0, r.level || '', countryName(r.country), whenText(r.lastAt), s ? s.amount : 0, s && s.pass ? 'yes' : 'no']; })], 'hippo-win-back'); } }, 'Export CSV'), sendBtn)),
+      rows.length ? h('div.scroll.tall', {}, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, all), ['Player', 'Played', 'Races', 'Level', 'Country', 'Last seen', 'Spent'].map((x, i) => h(i >= 1 && i <= 3 ? 'th.n' : 'th', {}, x)))),
+        h('tbody', {}, rows.slice(0, 500).map(r => { const s = spent.get(r.id), box_ = h('input', { type: 'checkbox', checked: picked.has(r.id), style: 'width:auto', 'aria-label': `Select ${nameOf(r.id, r.name)}`, onchange: e => { if (e.target.checked) picked.add(r.id); else picked.delete(r.id); draw(); } });
+          return h('tr', {}, h('td', {}, box_), h('td', {}, h('button.linkrow', { style: 'border:0;padding:0', onclick: () => go('players', { id: r.id }) }, h('div.name', {}, nameOf(r.id, r.name)), h('div.faint.mono', {}, showId(r.id)))),
+            h('td.n.mono', {}, hours(r.seconds)), h('td.n.mono', {}, num(r.races || 0)), h('td.n.mono', {}, r.level || '-'), h('td', {}, `${flag(r.country)} ${countryName(r.country)}`),
+            h('td', {}, seenText(r.lastAt)), h('td', {}, s ? h('span.tag', { class: s.pass ? 'y' : 'b' }, `${s.amount ? money(s.amount, s.cur) : ''}${s.pass ? (s.amount ? ' · ' : '') + 'PASS' : ''}` || `${s.n} buys`) : h('span.faint', {}, '-'))); }))))
+        : empty('Nobody here. Everyone who played that much is still coming back.'),
+      ...(rows.length > 500 ? [h('p.faint', {}, `Showing the 500 who played most of ${num(rows.length)}. Export CSV has them all.`)] : []));
+  }
+  onLeave(onNames(() => { if (live() && rows.length) draw(); }));
+  load();
+}
+
+// ------------------------------------------------------------------ best time: when players are online, hour by hour
+// stats_minutes counts the phones playing each minute; summed per hour, divided by 60, that is how many were online on average.
+// Finished days are kept in this browser, so only today is read again.
+async function besttime(v, live, onLeave) {
+  const grid = h('div.card.stack', {}, loading()), best = h('div.card.stack', {}, loading()), byHour = h('div.card.stack', {}, loading());
+  v.replaceChildren(head('Best Time', 'When your players are online, hour by hour (India time). Send notifications just before the busiest hours.'), h('div.two', { style: 'margin-bottom:16px' }, best, byHour), grid);
+  const keys = Array.from({ length: 7 }, (_, i) => dayKey(6 - i)), today = dayKey(), nowHour = istDate().getUTCHours();
+  const hourLabel = hh => { const h12 = hh % 12 || 12; return `${h12} ${hh < 12 ? 'AM' : 'PM'}`; };
+  async function hoursOf(key) {
+    const cacheKey = `hippoAdmin.hours.v1.${key}`;
+    if (key !== today) { try { const c = JSON.parse(localStorage.getItem(cacheKey) || 'null'); if (c && c.length === 24) return c; } catch { /* read again */ } }
+    const out = new Array(24).fill(null);
+    for (let start = 0; start < 24; start += 6) {   // six hours at a time
+      await Promise.all(Array.from({ length: 6 }, (_, j) => start + j).map(async hh => {
+        if (key === today && hh > nowHour) return;
+        const hs = String(hh).padStart(2, '0');
+        out[hh] = (await minuteSum(`${key}${hs}00`, `${key}${hs}60`)) / 60;
+      }));
+    }
+    if (key !== today) { try { localStorage.setItem(cacheKey, JSON.stringify(out)); } catch { /* full */ } }
+    return out;
+  }
+  let data;
+  try { data = []; for (const k of keys) { data.push({ key: k, hours: await hoursOf(k) }); if (!live()) return; } }
+  catch (e) { [grid, best, byHour].forEach(b => b.replaceChildren(h('div.note.danger', {}, friendly(e)))); return; }
+  if (!live()) return;
+  const most = Math.max(0.0001, ...data.flatMap(d => d.hours.filter(x => x !== null)));
+  const hasAny = data.some(d => d.hours.some(x => x > 0));
+  const weekday = key => new Date(Date.UTC(+key.slice(0, 4), +key.slice(4, 6) - 1, +key.slice(6))).toLocaleDateString('en-IN', { weekday: 'short', timeZone: 'UTC' });
+  const cell = x => x === null ? h('td', { style: 'background:transparent' }) : h('td.mono', { title: `${x.toFixed(1)} online`, style: `text-align:center;font-size:11px;padding:6px 2px;background:rgba(214,180,122,${(x / most * 0.85).toFixed(3)});color:${x / most > 0.55 ? '#1b1408' : 'var(--soft)'}` }, x >= 0.5 ? String(Math.round(x)) : '');
+  grid.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Last 7 days, hour by hour'), h('span.faint', {}, 'average players online · India time')),
+    h('div.scroll', {}, h('table', { style: 'border-spacing:2px;border-collapse:separate' },
+      h('thead', {}, h('tr', {}, h('th', {}, ''), Array.from({ length: 24 }, (_, hh) => h('th', { style: 'text-align:center;padding:4px 2px;font-size:10px' }, hh % 3 === 0 ? hourLabel(hh) : '')))),
+      h('tbody', {}, data.map(d => h('tr', {}, h('td', { style: 'white-space:nowrap;padding-right:10px' }, h('b', {}, weekday(d.key)), ' ', h('span.faint', {}, d.key === today ? 'today' : dayLabel(d.key))), d.hours.map(cell)))))),
+    ...(hasAny ? [] : [h('p.faint', {}, 'No minute-by-minute data yet. It fills in as players play the newer game versions.')]));
+  // averages per hour (finished hours only) and the best ones
+  const avg = Array.from({ length: 24 }, (_, hh) => { const xs = data.map(d => d.hours[hh]).filter(x => x !== null); return xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : 0; });
+  const order = avg.map((x, hh) => [hh, x]).sort((a, b) => b[1] - a[1]);
+  const top = order.slice(0, 3).filter(([, x]) => x > 0);
+  const dayTotal = data.map(d => ({ key: d.key, sum: d.hours.reduce((s, x) => s + (x || 0), 0) })).filter(d => d.key !== today && d.sum > 0).sort((a, b) => b.sum - a.sum);
+  const peak = top[0];
+  best.replaceChildren(h('h2', {}, 'When to send'),
+    peak ? h('div.stack', { style: 'gap:10px' },
+      h('div.mini-stat', {}, h('b', {}, hourLabel((peak[0] + 23) % 24)), h('span', {}, 'Send notifications around this time'), h('small', {}, `an hour before the busiest hour, ${hourLabel(peak[0])}-${hourLabel((peak[0] + 1) % 24)} (about ${peak[1].toFixed(1)} online)`)),
+      h('div.fields', { style: 'grid-template-columns:repeat(auto-fit,minmax(150px,1fr))' },
+        h('div.mini-stat', {}, h('b', {}, top.map(([hh]) => hourLabel(hh)).join(', ')), h('span', {}, 'Busiest hours'), h('small', {}, 'average of the last 7 days')),
+        h('div.mini-stat', {}, h('b', {}, dayTotal[0] ? weekday(dayTotal[0].key) : '-'), h('span', {}, 'Busiest day'), h('small', {}, dayTotal[0] ? dayLabel(dayTotal[0].key) : '')),
+        h('div.mini-stat', {}, h('b', {}, hourLabel(order[order.length - 1][0])), h('span', {}, 'Quietest hour'), h('small', {}, 'good for updates and fixes'))))
+      : empty('Not enough data yet.'));
+  const top1 = Math.max(0.0001, ...avg);
+  byHour.replaceChildren(h('h2', {}, 'Average by hour'), h('div.hbars', {}, avg.map((x, hh) => h('div.hbar', {}, h('span.hlabel.mono', {}, hourLabel(hh)), h('span.htrack', {}, h('i', { style: `width:${Math.max(x / top1 * 100, x > 0 ? 1.5 : 0)}%;background:${top.some(([t]) => t === hh) ? 'var(--gold)' : '#71717a'}` })), h('small.mono', { style: 'grid-column:auto' }, x.toFixed(1))))));
+}
+
 // ------------------------------------------------------------------ the frame
 const NAV = [
   ['', [['dashboard', 'Dashboard', 'home'], ['live', 'Live Board', 'pulse'], ['analytics', 'Analytics', 'chart'], ['support', 'Help & Support', 'help']]],
-  ['SEND', [['gift', 'Send Gift / Mail', 'gift'], ['notify', 'Notification', 'bell'], ['history', 'Sent Mail', 'mail']]],
+  ['SEND', [['gift', 'Send Gift / Mail', 'gift'], ['notify', 'Notification', 'bell'], ['history', 'Sent Mail', 'mail'], ['winback', 'Win Back', 'back'], ['besttime', 'Best Time', 'clock']]],
   ['COMMUNITY', [['forms', 'Creator Forms', 'form'], ['creators', 'Creators', 'star'], ['partners', 'Partners', 'crown'], ['players', 'Players', 'users']]],
   ['MONEY', [['earnings', 'Earnings', 'coin'], ['purchases', 'Purchases', 'cart']]],
   ['GAME', [['rivers', 'Rivers', 'river'], ['reports', 'Reports', 'flag'], ['settings', 'Game Settings', 'gear'], ['log', 'Activity Log', 'log']]],
 ];
-const PAGES = { dashboard, live: liveBoard, analytics, support, gift: v => composer(v, false), notify: v => composer(v, true), history, forms, creators: v => people(v, 'creators'), partners: v => people(v, 'partners'), players, rivers, reports, settings, log: activity, purchases, earnings };
+const PAGES = { dashboard, live: liveBoard, analytics, support, gift: v => composer(v, false), notify: v => composer(v, true), history, forms, creators: v => people(v, 'creators'), partners: v => people(v, 'partners'), players, rivers, reports, settings, log: activity, purchases, earnings, winback, besttime };
 let view, side, pendingBadge, supportBadge, prefill = null, leaveWork = [];
 function go(page, data) { prefill = data || null; if (location.hash.slice(1) === page) route(); else location.hash = page; }
 function shell() {
@@ -601,7 +764,8 @@ async function route() {
 async function dashboard(v, live, onLeave) {
   // Live: the waiting forms and the last actions come by listener; the counts are re-counted on the server every 30 s.
   const stats = h('div.stats'), formsBox = h('div.card.stack', {}, loading()), logsBox = h('div.card.stack', {}, loading());
-  v.replaceChildren(head('Dashboard', 'Everything about the game in one place.', h('span.livepill', {}, h('i'), 'LIVE')), stats,
+  const healthBox = h('div.card.stack', { style: 'margin-bottom:16px' }, h('h2', {}, 'Health'), loading());
+  v.replaceChildren(head('Dashboard', 'Everything about the game in one place.', h('span.livepill', {}, h('i'), 'LIVE')), stats, healthBox,
     h('div.two', {}, formsBox, h('div.stack', {},
       h('div.card.stack', {}, h('h2', {}, 'Quick actions'), h('div.row', {}, h('button.btn.gold', { onclick: () => go('gift') }, icon('gift'), 'Send gift'), h('button.btn', { onclick: () => go('notify') }, icon('bell'), 'Notification'), h('button.btn', { onclick: () => go('analytics') }, icon('chart'), 'Analytics'), h('button.btn', { onclick: () => go('support') }, icon('help'), 'Support'), h('button.btn', { onclick: () => go('partners') }, icon('crown'), 'Add partner'))),
       logsBox)));
@@ -628,9 +792,11 @@ async function dashboard(v, live, onLeave) {
     const logs = snap.docs.map(d => d.data());
     logsBox.replaceChildren(h('h2', {}, 'Last actions'), logs.length ? h('div.list', {}, logs.map(l => h('div.item', {}, h('div.grow', {}, h('div.name', {}, l.action), h('div.faint', {}, whenText(l.at)))))) : h('p.faint', {}, 'Nothing yet.'));
   }, e => logsBox.replaceChildren(h('div.note.danger', {}, friendly(e)))));
+  drawHealth(healthBox, live).catch(e => { console.warn(e); healthBox.replaceChildren(h('h2', {}, 'Health'), h('p.faint', {}, 'Could not check right now.')); });
+  const healthTimer = setInterval(() => { if (live() && !document.hidden) drawHealth(healthBox, live).catch(console.warn); }, 300000);
   await counts();
   const timer = setInterval(() => { if (live() && !document.hidden) counts().catch(console.warn); }, 30000);
-  onLeave(() => { clearInterval(timer); stops.forEach(s => s()); });
+  onLeave(() => { clearInterval(timer); clearInterval(healthTimer); stops.forEach(s => s()); });
 }
 
 // ------------------------------------------------------------------ gift, mail and notification
@@ -643,6 +809,10 @@ function composer(v, pushOnly) {
   const push = h('input', { maxlength: MAX_PUSH, placeholder: pushOnly ? 'Double Bubbles weekend starts now!' : 'Leave empty for: Check your mail! A surprise is waiting', oninput: () => paint() });
   const num = ph => h('input', { type: 'number', min: 0, inputmode: 'numeric', placeholder: ph, oninput: () => paint() });
   const pearls = num('0'), bubbles = num('0'), level = num('-'), rp = num('-');
+  if (given.title) title.value = String(given.title).slice(0, MAX_TITLE);
+  if (given.message) message.value = String(given.message).slice(0, MAX_MESSAGE);
+  if (given.push && !pushOnly) push.value = String(given.push).slice(0, MAX_PUSH);
+  if (given.bubbles) bubbles.value = String(given.bubbles);
   const seg = h('div.seg', { role: 'group', 'aria-label': 'Who gets it' });
   const idsBox = h('div.stack', {}, field('Player IDs', ids, 'spaces are fine'));
   const chips = h('div.chips'), preview = h('div'), warn = h('div');
