@@ -291,3 +291,13 @@ th.sorted{color:var(--ink)}
 }
 @media(max-width:560px){.details{grid-template-columns:repeat(2,minmax(0,1fr))}.meter{grid-template-columns:22px minmax(70px,105px) minmax(30px,1fr) 44px}.pct{display:none}.xaxis span{font-size:9px}.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.stat b{font-size:22px}.nowlist .faint.mono,.livelist .faint.mono{display:none}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+
+/* timeline on the player page */
+.timeline{display:grid;gap:0;border-left:1px solid var(--line2);margin-left:11px;padding-left:0}
+.tl{display:flex;gap:12px;align-items:flex-start;padding:8px 0 8px 0;position:relative}
+.tldot{flex:none;width:22px;height:22px;margin-left:-11px;border-radius:50%;background:var(--card2);border:1px solid var(--line2);display:grid;place-items:center;font-size:11px;color:var(--soft)}
+.tldot.ty{color:var(--accent);border-color:rgba(214,180,122,.5)}.tldot.tg{color:var(--ok);border-color:rgba(127,191,142,.5)}.tldot.tb{color:#a1a1aa}.tldot.tr{color:var(--bad);border-color:rgba(229,103,107,.5)}
+/* a goal reached */
+.goaldone{animation:glowgoal 1.6s ease-in-out infinite}
+@keyframes glowgoal{50%{box-shadow:0 0 14px rgba(214,180,122,.55)}}
+button.mini-stat:hover{border-color:var(--line2)}

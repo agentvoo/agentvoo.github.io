@@ -34,6 +34,10 @@ const ICONS = {
   mail: 'M3 5h18v14H3zM3 6l9 7 9-7',
   gear: 'M12 15a3 3 0 100-6 3 3 0 000 6zM19 12l2-1-2-4-2 1-2-1-1-3H10L9 7 7 8 5 7l-2 4 2 1v2l-2 1 2 4 2-1 2 1 1 3h4l1-3 2-1 2 1 2-4-2-1z',
   log: 'M12 7v5l3 3M12 22a10 10 0 110-20 10 10 0 010 20z',
+  calendar: 'M3 5h18v16H3zM3 10h18M8 3v4M16 3v4',
+  target: 'M12 22a10 10 0 110-20 10 10 0 010 20zM12 17a5 5 0 110-10 5 5 0 010 10zM12 13a1 1 0 100-2 1 1 0 000 2z',
+  trophy: 'M8 21h8M12 17v4M7 4h10v5a5 5 0 01-10 0zM7 6H4a3 3 0 003 4M17 6h3a3 3 0 01-3 4',
+  medal: 'M8 2l4 7 4-7M12 22a6 6 0 110-12 6 6 0 010 12zM12 13.5l1 2 2 .3-1.5 1.4.4 2.1-1.9-1-1.9 1 .4-2.1-1.5-1.4 2-.3z',
   ticket: 'M3 8a2 2 0 002-2h14a2 2 0 002 2v2a2 2 0 000 4v2a2 2 0 00-2 2H5a2 2 0 00-2-2v-2a2 2 0 000-4zM14 6v12',
   back: 'M9 14L4 9l5-5M4 9h11a5 5 0 010 10h-2',
   clock: 'M12 22a10 10 0 110-20 10 10 0 010 20zM12 6v6l4 2',
@@ -139,16 +143,36 @@ const verCmp = (a, b) => { const x = verParts(a), y = verParts(b); for (let i = 
 let appConfigP = null;
 const appConfig = () => appConfigP || (appConfigP = fb.getDoc(ref('config', 'app')).then(s => (s.exists() ? s.data() : {})).catch(() => ({})));
 /** Listens to today's players and calls back with [{v, n}] newest version first, and the newest version known. */
-function watchVersions(listen, next) {
-  let latestSet = '';
-  appConfig().then(c => { latestSet = String(c.latestVersion || ''); });
-  return listen(fb.query(col('stats_players'), fb.where('lastDay', '==', Number(dayKey())), fb.limit(5000)), snap => {
-    const by = new Map();
-    snap.docs.forEach(d => { const v = String(d.data().version || '').trim() || '?'; by.set(v, (by.get(v) || 0) + 1); });
-    const rows = [...by].map(([v, n]) => ({ v, n })).sort((a, b) => verCmp(b.v, a.v));
-    const newest = [latestSet, ...rows.map(r => r.v)].filter(v => v && v !== '?').sort((a, b) => verCmp(b, a))[0] || '';
-    next(rows, newest, snap.size);
-  });
+/** Today's players by the version they run now, counted on the server: a few reads whatever the number of players.
+ *  The versions to count come from today's and yesterday's first reports and Game Settings' latest version. */
+async function readVersions() {
+  const today = Number(dayKey()), conf = await appConfig();
+  const dims = async key => { try { return (await fb.getDocs(col(`stats_days/${key}/dims`))).docs.map(d => d.id).filter(id => id.startsWith('v_')).map(id => id.slice(2)); } catch { return []; } };
+  const names = [...new Set([...(await dims(dayKey())), ...(await dims(dayKey(1))), String(conf.latestVersion || '')].filter(Boolean))];
+  const base = fb.query(col('stats_players'), fb.where('lastDay', '==', today));
+  const total = await count(base);
+  let rows;
+  try {
+    rows = (await Promise.all(names.map(async v => ({ v, n: (await fb.getCountFromServer(fb.query(col('stats_players'), fb.where('lastDay', '==', today), fb.where('version', '==', v)))).data().count })))).filter(r => r.n > 0);
+  } catch (e) {   // no index for two filters: read the day's players instead (bounded)
+    console.warn('versions by count', e);
+    const snap = await fb.getDocs(fb.query(col('stats_players'), fb.where('lastDay', '==', today), fb.limit(5000)));
+    const by = new Map(); snap.docs.forEach(d => { const v = String(d.data().version || '').trim() || '?'; by.set(v, (by.get(v) || 0) + 1); });
+    rows = [...by].map(([v, n]) => ({ v, n }));
+  }
+  const counted = rows.reduce((t, r) => t + r.n, 0);
+  if (total && total > counted) rows.push({ v: '?', n: total - counted });
+  rows.sort((a, b) => verCmp(b.v, a.v));
+  const newest = [String(conf.latestVersion || ''), ...rows.map(r => r.v)].filter(v => v && v !== '?').sort((a, b) => verCmp(b, a))[0] || '';
+  return { rows, newest, total: total || counted };
+}
+/** Reads the versions now and every minute while the page is open. */
+function watchVersions(next, live, onLeave) {
+  let busy = false;
+  const read = async () => { if (busy || !live()) return; busy = true; try { const r = await readVersions(); if (live()) next(r.rows, r.newest, r.total); } catch (e) { console.warn(e); } finally { busy = false; } };
+  read();
+  const t = setInterval(read, 60000);
+  onLeave(() => clearInterval(t));
 }
 
 // ---------------------------------------------------------------- NameBook: every player's name, from any source, shared by all pages
@@ -353,9 +377,8 @@ async function purchases(v, live, onLeave) {
 
   // ---------------------------------------------------------------- active players: today, 7 days, this month
   async function readActive() {
-    const ids = async key => { try { return (await fb.getDocs(col(`stats_days/${key}/players`))).docs.map(d => d.id); } catch (e) { console.warn(e); return []; } };
-    const week = await Promise.all(Array.from({ length: 7 }, (_, i) => ids(dayKey(i))));
-    const dau = week[0].length, wau = new Set(week.flat()).size, mau = await count(col(`stats_months/${dayKey().slice(0, 6)}/players`));
+    // counted on the server (a read per 1,000 players): today's players, everyone who reported in the last 7 days, this month
+    const [dau, wau, mau] = await Promise.all([count(col(`stats_days/${dayKey()}/players`)), count(fb.query(col('stats_players'), fb.where('lastAt', '>=', nowSec() - 7 * 86400))), count(col(`stats_months/${dayKey().slice(0, 6)}/players`))]);
     const t = await dayTotals(dayKey(), true), y = await dayTotals(dayKey(1), true).catch(() => null);
     if (!live()) return;
     const stick = mau ? Math.round(dau / mau * 100) : 0;
@@ -479,33 +502,33 @@ async function earnings(v, live, onLeave) {
 
   // ---------------------------------------------------------------- by country (all time): every player's ads, plus purchases
   async function readGeo() {
-    let docs = [];
-    try {   // in pages of 5,000 (Firestore allows at most 10,000 a query), up to 100,000 players
-      let after = null;
-      for (let page = 0; page < 20; page++) {
-        const q = after ? fb.query(col('stats_players'), fb.orderBy(fb.documentId()), fb.where(fb.documentId(), '>', after), fb.limit(5000)) : fb.query(col('stats_players'), fb.orderBy(fb.documentId()), fb.limit(5000));
-        const snap = await fb.getDocs(q);
-        snap.docs.forEach(d => docs.push(d.data()));
-        if (snap.size < 5000) break;
-        after = snap.docs[snap.docs.length - 1].id;
-      }
+    // per country, counted and summed on the server: a few reads per country whatever the number of players
+    let groups = [];
+    try {
+      const all = (await fb.getDocs(col('stats_all'))).docs.filter(d => d.id.startsWith('c_')).map(d => ({ c: d.id.slice(2), n: Number(d.data().n) || 0 }))
+        .sort((a, b) => b.n - a.n).slice(0, 30);
+      groups = await Promise.all(all.map(async ({ c }) => {
+        const q = fb.query(col('stats_players'), fb.where('country', '==', c));
+        const [players, ...sums] = await Promise.all([count(q), ...AD_TYPES.map(([k]) => fb.getAggregateFromServer(q, { v: fb.sum(k) }).then(r => r.data().v || 0).catch(() => 0))]);
+        const g = { c, players: players || 0 }; AD_TYPES.forEach(([k], i) => { g[k] = sums[i]; }); return g;
+      }));
     } catch (e) { geoBox.replaceChildren(h('div.note.danger', {}, friendly(e))); return; }
     if (!live()) return;
-    drawGeo(docs);
-    geoData = docs;
+    geoData = groups;
+    drawGeo();
   }
   let geoData = null;
   function drawGeo(docs = geoData) {
     if (!docs) return;
     const by = new Map();
     for (const p of docs) {
-      const c = p.country || 'XX', g = by.get(c) || { c, players: 0, ads: 0, adE: 0, buys: 0, buyE: 0 };
-      g.players++; g.ads += adsOf(p); g.adE += adEarn(p, ecpm); by.set(c, g);
+      const c = p.c || 'XX', g = by.get(c) || { c, players: 0, ads: 0, adE: 0, buys: 0, buyE: 0 };
+      g.players += p.players; g.ads += adsOf(p); g.adE += adEarn(p, ecpm); by.set(c, g);
     }
     for (const r of buys) if (r.restored !== 'yes' && (r.currency || 'INR') === cur()) { const c = r.country || 'XX', g = by.get(c) || { c, players: 0, ads: 0, adE: 0, buys: 0, buyE: 0 }; g.buys++; g.buyE += Number(r.amount) || 0; by.set(c, g); }
     const list = [...by.values()].map(g => ({ ...g, total: g.adE + g.buyE })).sort((a, b) => b.total - a.total);
     const most = Math.max(1, ...list.map(g => g.total));
-    geoBox.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Earnings by country'), h('span.faint', {}, `all time · ${num(docs.length)} players`)),
+    geoBox.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Earnings by country'), h('span.faint', {}, `all time · ${num(docs.reduce((t, g) => t + g.players, 0))} players in the top ${docs.length} countries`)),
       list.length ? h('div.scroll', {}, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Country'), ['Players', 'Ads', 'Ad earnings', 'Purchases', 'Purchase earnings', 'Total', 'Per player'].map(x => h('th.n', {}, x)), h('th', {}, ''))),
         h('tbody', {}, list.slice(0, 40).map(g => h('tr', {}, h('td', {}, `${flag(g.c)} ${countryName(g.c)}`), h('td.n.mono', {}, num(g.players)), h('td.n.mono', {}, num(g.ads)), h('td.n.mono', {}, m(g.adE)),
           h('td.n.mono', {}, num(g.buys)), h('td.n.mono', {}, m(g.buyE)), h('td.n.mono', {}, h('b', {}, m(g.total))), h('td.n.mono', {}, g.players ? m(g.total / g.players) : '-'),
@@ -592,11 +615,9 @@ async function healthChecks() {
   } catch (e) { console.warn(e); }
   // 3. old versions among today's players
   try {
-    const [snap, conf] = await Promise.all([fb.getDocs(fb.query(col('stats_players'), fb.where('lastDay', '==', Number(dayKey())), fb.limit(5000))), appConfig()]);
-    const vs = snap.docs.map(d => String(d.data().version || '')).filter(Boolean);
-    const newest = [String(conf.latestVersion || ''), ...vs].filter(Boolean).sort((a, b) => verCmp(b, a))[0];
-    const old = vs.filter(x => verCmp(x, newest) < 0).length;
-    if (vs.length >= 20 && old / vs.length > 0.4) out.push({ level: 'warn', text: `${Math.round(old / vs.length * 100)}% of today's players are on a version older than v${newest}.`, hint: 'Send an update notification, or set a minimum version in Game Settings once the new one is live.' });
+    const { rows: vr, newest, total } = await readVersions();
+    const old = vr.filter(r => r.v !== '?' && verCmp(r.v, newest) < 0).reduce((t, r) => t + r.n, 0);
+    if (total >= 20 && old / total > 0.4) out.push({ level: 'warn', text: `${Math.round(old / total * 100)}% of today's players are on a version older than v${newest}.`, hint: 'Send an update notification, or set a minimum version in Game Settings once the new one is live.' });
   } catch (e) { console.warn(e); }
   // 4. purchases: none for 3 days (only once purchases are being reported)
   try {
@@ -801,7 +822,7 @@ async function freepass(v, live, onLeave) {
   }
   try { const s = await fb.getDoc(ref('config', 'earnings')); if (s.exists()) ecpm = { ...ecpm, ...s.data() }; } catch { /* the defaults */ }
   if (!live()) return;
-  stops.push(fb.onSnapshot(fb.query(col('purchases'), fb.where('kind', '==', 'pass')), snap => {
+  stops.push(fb.onSnapshot(fb.query(col('purchases'), fb.where('kind', '==', 'pass'), fb.limit(5000)), snap => {
     if (!live()) return; buyers = new Set(snap.docs.map(d => d.data().uid)); drawTop(); drawList();
   }, () => { buyers = new Set(); }));
   stops.push(fb.onSnapshot(fb.query(col('free_passes'), fb.orderBy('at', 'desc'), fb.limit(5000)), snap => {
@@ -815,15 +836,257 @@ async function freepass(v, live, onLeave) {
   onLeave(onNames(() => { if (live()) { drawTop(); drawList(); } }));
 }
 
+// ------------------------------------------------------------------ shared: days, earnings of a day, D1 retention
+const nextDayKey = key => { const d = new Date(Date.UTC(+key.slice(0, 4), +key.slice(4, 6) - 1, +key.slice(6) + 1)); return `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, '0')}${String(d.getUTCDate()).padStart(2, '0')}`; };
+/** Day totals for many days, a few days at a time (finished days come from this browser's cache after the first time). */
+async function manyDays(keys) {
+  const out = [];
+  for (let i = 0; i < keys.length; i += 8) {
+    const part = keys.slice(i, i + 8);
+    const got = await Promise.all(part.map(k => dayTotals(k, k >= dayKey(1)).catch(() => ({ ...EMPTY_DAY }))));
+    part.forEach((k, j) => out.push({ key: k, t: got[j] }));
+  }
+  return out;
+}
+async function earningsSettings() { try { const s = await fb.getDoc(ref('config', 'earnings')); return { ...DEFAULT_ECPM, ...(s.exists() ? s.data() : {}) }; } catch { return { ...DEFAULT_ECPM }; } }
+/** The newest purchases (up to 5000), shared by the pages for 5 minutes so opening pages does not read them again and again. */
+let buysMemo = null;
+function recentPurchases() {
+  if (buysMemo && Date.now() - buysMemo.at < 300000) return buysMemo.p;
+  const p = fb.getDocs(fb.query(col('purchases'), fb.orderBy('at', 'desc'), fb.limit(5000))).then(s => s.docs.map(d => d.data())).catch(() => { buysMemo = null; return []; });
+  buysMemo = { at: Date.now(), p }; return p;
+}
+const purchaseSum = (buys, keys, cur) => buys.filter(r => keys.includes(String(r.day)) && r.restored !== 'yes' && (r.currency || 'INR') === cur).reduce((t, r) => t + (Number(r.amount) || 0), 0);
+/** D1 retention of the players who were new on key (the next day must have started). */
+async function dayOneRate(key, fresh) {
+  if (!fresh || key >= dayKey()) return null;
+  const n = await count(fb.query(col(`stats_days/${nextDayKey(key)}/players`), fb.where('firstDay', '==', Number(key))));
+  return n === null ? null : n / fresh * 100;
+}
+const pctChange = (now, was) => !was ? null : Math.round((now - was) / was * 100);
+function changeTag(p, goodUp = true) {
+  if (p === null || !isFinite(p)) return h('span.faint', {}, '-');
+  const good = goodUp ? p >= 0 : p <= 0;
+  return h('span.tag', { class: p === 0 ? '' : good ? 'g' : 'r' }, `${p > 0 ? '▲ +' : p < 0 ? '▼ ' : ''}${p}%`);
+}
+
+// ------------------------------------------------------------------ weekly report: this week against last week
+async function weekly(v, live, onLeave) {
+  const box = h('div.card.stack', {}, loading()), daysBox = h('div.card.stack', {}, loading());
+  v.replaceChildren(head('Weekly Report', 'The last 7 finished days against the 7 before them. Green is better, red is worse.'), box, daysBox);
+  const keys = Array.from({ length: 14 }, (_, i) => dayKey(14 - i));   // yesterday back to 14 days ago
+  const [days, ecpm, buys] = await Promise.all([manyDays(keys), earningsSettings(), recentPurchases()]);
+  if (!live()) return;
+  const prev = days.slice(0, 7), cur = days.slice(7), c = ecpm.currency || 'INR';
+  const sum = (list, f) => list.reduce((t, d) => t + f(d.t), 0);
+  const d1 = async list => { const r = (await Promise.all(list.slice(0, 6).map(d => dayOneRate(d.key, d.t.fresh)))).filter(x => x !== null); return r.length ? r.reduce((t, x) => t + x, 0) / r.length : null; };
+  const [d1Cur, d1Prev] = await Promise.all([d1(cur), d1(prev)]);
+  if (!live()) return;
+  const earn = list => sum(list, t => adEarn(t, ecpm)) + purchaseSum(buys, list.map(d => d.key), c);
+  const rowsM = [
+    ['Average players a day', sum(cur, t => t.players) / 7, sum(prev, t => t.players) / 7, x => num(Math.round(x))],
+    ['New players', sum(cur, t => t.fresh), sum(prev, t => t.fresh), num],
+    ['Hours played', sum(cur, t => t.seconds) / 3600, sum(prev, t => t.seconds) / 3600, x => num(Math.round(x))],
+    ['Minutes per player a day', sum(cur, t => t.seconds) / 60 / Math.max(1, sum(cur, t => t.players)), sum(prev, t => t.seconds) / 60 / Math.max(1, sum(prev, t => t.players)), x => x.toFixed(1)],
+    ['Races', sum(cur, t => t.races), sum(prev, t => t.races), num],
+    ['Ads watched', sum(cur, t => adsOf(t)), sum(prev, t => adsOf(t)), num],
+    ['Ad earnings (estimate)', sum(cur, t => adEarn(t, ecpm)), sum(prev, t => adEarn(t, ecpm)), x => money(x, c)],
+    ['Purchase earnings', purchaseSum(buys, cur.map(d => d.key), c), purchaseSum(buys, prev.map(d => d.key), c), x => money(x, c)],
+    ['Total earnings', earn(cur), earn(prev), x => money(x, c)],
+    ['Day 1 retention', d1Cur, d1Prev, x => x === null ? '-' : `${Math.round(x)}%`],
+  ];
+  const best = [...cur].sort((a, b) => b.t.players - a.t.players)[0];
+  const range = list => `${dayLabel(list[0].key)} - ${dayLabel(list[list.length - 1].key)}`;
+  box.replaceChildren(h('div.row.between', {}, h('h2', {}, 'This week vs last week'),
+    h('button.btn.small', { onclick: () => csv([['Measure', `This week (${range(cur)})`, `Last week (${range(prev)})`, 'Change %'], ...rowsM.map(([l, a, b, f]) => [l, f(a), f(b), a === null || b === null ? '' : pctChange(a, b) ?? ''])], 'hippo-weekly') }, 'Export CSV')),
+    h('div.scroll', {}, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, ''), h('th.n', {}, `This week`), h('th.n', {}, 'Last week'), h('th.n', {}, 'Change'))),
+      h('tbody', {}, rowsM.map(([l, a, b, f]) => h('tr', {}, h('td', {}, l), h('td.n.mono', {}, h('b', {}, f(a))), h('td.n.mono.faint', {}, f(b)), h('td.n', {}, a === null || b === null ? h('span.faint', {}, '-') : changeTag(pctChange(a, b)))))))),
+    h('p.faint', {}, `This week: ${range(cur)}. Last week: ${range(prev)}. Today is left out until it is over. ${best && best.t.players ? `Best day this week: ${dayLabel(best.key)} with ${num(best.t.players)} players.` : ''}`));
+  const most = Math.max(1, ...days.map(d => d.t.players));
+  daysBox.replaceChildren(h('h2', {}, 'Day by day'), h('div.hbars', {}, [...cur].reverse().map((d, i) => {
+    const before = prev[6 - i];
+    return h('div.hbar', {}, h('span.hlabel', {}, `${new Date(Date.UTC(+d.key.slice(0, 4), +d.key.slice(4, 6) - 1, +d.key.slice(6))).toLocaleDateString('en-IN', { weekday: 'short', timeZone: 'UTC' })} ${dayLabel(d.key)}`),
+      h('span.htrack', {}, h('i', { style: `width:${Math.max(d.t.players / most * 100, d.t.players ? 1.5 : 0)}%;background:#a1a1aa` })),
+      h('small.mono', { style: 'grid-column:auto' }, `${num(d.t.players)} `, changeTag(pctChange(d.t.players, before ? before.t.players : 0))));
+  })), h('p.faint', {}, 'Players each day; the change is against the same weekday last week.'));
+}
+
+// ------------------------------------------------------------------ goals: targets with progress (config/goals, shared by every admin)
+const GOALS = [
+  ['dau', 'Players today', 'players who played today', x => num(Math.round(x))],
+  ['fresh', 'New players today', 'first time in the game today', x => num(Math.round(x))],
+  ['total', 'Total players', 'everyone who ever opened the game', x => num(Math.round(x))],
+  ['month', 'Earnings this month', 'ads (estimate) + purchases', null],
+  ['d1', 'Day 1 retention', 'average of the last 7 days', x => `${Math.round(x)}%`],
+];
+async function goalValues() {
+  const monthKeys = (() => { const out = []; for (let i = 0; i < 31; i++) { const k = dayKey(i); if (k.slice(0, 6) === dayKey().slice(0, 6)) out.push(k); } return out; })();
+  const [today, total, ecpm, buys, monthDays, last8] = await Promise.all([dayTotals(dayKey(), true), count(col('users')), earningsSettings(), recentPurchases(), manyDays(monthKeys), manyDays(Array.from({ length: 7 }, (_, i) => dayKey(i + 1)))]);
+  const c = ecpm.currency || 'INR';
+  const rates = (await Promise.all(last8.map(d => dayOneRate(d.key, d.t.fresh)))).filter(x => x !== null);
+  return { c, values: { dau: today.players, fresh: today.fresh, total: total || 0, month: monthDays.reduce((t, d) => t + adEarn(d.t, ecpm), 0) + purchaseSum(buys, monthKeys, c), d1: rates.length ? rates.reduce((t, x) => t + x, 0) / rates.length : 0 } };
+}
+async function readGoals() { try { const s = await fb.getDoc(ref('config', 'goals')); return s.exists() ? s.data() : {}; } catch { return {}; } }
+function goalBars(goals, got) {
+  const set = GOALS.filter(([k]) => Number(goals[k]) > 0);
+  if (!set.length) return null;
+  return h('div.stack', { style: 'gap:14px' }, set.map(([k, label, , fmt]) => {
+    const f = fmt || (x => money(x, got.c)), target = Number(goals[k]), now = got.values[k] || 0, p = Math.min(100, now / target * 100), done = now >= target;
+    return h('div.stack', { style: 'gap:6px' }, h('div.row.between', {}, h('b', {}, label), h('span.mono', {}, h('b', {}, f(now)), h('span.faint', {}, ` / ${f(target)}`), ' ', done ? h('span.tag.y.goaldone', {}, 'REACHED!') : h('span.faint', {}, `${Math.round(p)}%`))),
+      h('div.track', { style: 'height:10px' }, h('i', { style: `width:${Math.max(p, 1)}%;background:${done ? 'var(--accent)' : '#a1a1aa'}` })));
+  }));
+}
+async function goalsPage(v, live, onLeave) {
+  const edit = h('div.card.stack', {}, loading()), prog = h('div.card.stack', {}, loading());
+  v.replaceChildren(head('Goals', 'Set your targets; the bars fill up as the game grows. Every admin sees the same goals.'), h('div.two', {}, prog, edit));
+  let goals = await readGoals();
+  const draw = async () => {
+    const got = await goalValues(); if (!live()) return;
+    const bars = goalBars(goals, got);
+    prog.replaceChildren(h('h2', {}, 'Progress'), bars || empty('No goals yet. Set one on the right.'));
+  };
+  const inputs = GOALS.map(([k, label, hint]) => [k, h('input', { type: 'number', min: 0, step: k === 'month' ? '1' : k === 'd1' ? '1' : '1', inputmode: 'numeric', value: goals[k] || '', placeholder: 'off', 'aria-label': label }), label, hint]);
+  edit.replaceChildren(h('h2', {}, 'Targets'), h('p.faint', {}, 'Leave a box empty (or 0) to switch that goal off. Earnings use the currency set on the Earnings page.'),
+    ...inputs.map(([k, el, label, hint]) => h('label.f', {}, h('span', {}, `${label}${k === 'd1' ? ' (%)' : ''}`), el, h('small', {}, hint))),
+    h('button.btn.go', { onclick: act(async () => {
+      const next = {};
+      for (const [k, el, label] of inputs) { const n = el.value === '' ? 0 : Number(el.value); if (!(n >= 0) || n > 1e9 || (k === 'd1' && n > 100)) return toast(`${label}: enter a number${k === 'd1' ? ' from 0 to 100' : ''}.`, true); next[k] = Math.round(n * 100) / 100; }
+      await fb.setDoc(ref('config', 'goals'), next, { merge: true }); goals = { ...goals, ...next };
+      await logDo('Goals saved', GOALS.map(([k, l]) => next[k] ? `${l} ${next[k]}` : '').filter(Boolean).join(', ') || 'none'); toast('Saved'); prog.replaceChildren(h('h2', {}, 'Progress'), loading()); draw();
+    }) }, 'Save goals'));
+  await draw();
+  const t = setInterval(() => { if (live() && !document.hidden) draw(); }, 120000); onLeave(() => clearInterval(t));
+}
+
+// ------------------------------------------------------------------ records and milestones (Hall of Fame)
+const MILESTONES = [100, 250, 500, 1000, 2500, 5000, 10000, 25000, 50000, 100000, 250000, 500000, 1000000];
+async function readRecords() {
+  const keys = Array.from({ length: 90 }, (_, i) => dayKey(89 - i));
+  const [days, ecpm, buys, total, longest, racer] = await Promise.all([manyDays(keys), earningsSettings(), recentPurchases(), count(col('users')),
+    fb.getDocs(fb.query(col('stats_players'), fb.orderBy('seconds', 'desc'), fb.limit(1))).catch(() => null),
+    fb.getDocs(fb.query(col('stats_players'), fb.orderBy('races', 'desc'), fb.limit(1))).catch(() => null)]);
+  const c = ecpm.currency || 'INR';
+  const withE = days.map(d => ({ ...d, earn: adEarn(d.t, ecpm) + purchaseSum(buys, [d.key], c) }));
+  const top = f => withE.reduce((b, d) => (f(d) > (b ? f(b) : 0) ? d : b), null);
+  const spend = new Map(); for (const r of buys) if (r.restored !== 'yes' && (r.currency || 'INR') === c) { const s = spend.get(r.uid) || { uid: r.uid, name: r.name, amount: 0 }; s.amount += Number(r.amount) || 0; spend.set(r.uid, s); }
+  const bigSpender = [...spend.values()].sort((a, b) => b.amount - a.amount)[0] || null;
+  const first = (snap) => snap && !snap.empty ? { id: snap.docs[0].id, ...snap.docs[0].data() } : null;
+  return { c, total: total || 0, players: top(d => d.t.players), fresh: top(d => d.t.fresh), hours: top(d => d.t.seconds), earn: top(d => d.earn), longest: first(longest), racer: first(racer), bigSpender };
+}
+function recordCards(r, small) {
+  const card = (label, value, sub, onclick) => h(onclick ? 'button.mini-stat' : 'div.mini-stat', onclick ? { onclick, style: 'text-align:left;cursor:pointer;color:inherit;font:inherit' } : {}, h('b', {}, value), h('span', {}, label), sub ? h('small', {}, sub) : null);
+  const day = d => d ? dayLabel(d.key) : '';
+  const list = [
+    card('Most players in a day', r.players ? num(r.players.t.players) : '-', day(r.players)),
+    card('Most new players in a day', r.fresh ? num(r.fresh.t.fresh) : '-', day(r.fresh)),
+    card('Best earning day', r.earn && r.earn.earn ? money(r.earn.earn, r.c) : '-', day(r.earn)),
+    card('Most hours in a day', r.hours ? hours(r.hours.t.seconds) : '-', day(r.hours)),
+    card('Played the longest', r.longest ? hours(r.longest.seconds) : '-', r.longest ? nameOf(r.longest.id, r.longest.name) : '', r.longest ? () => go('players', { id: r.longest.id }) : null),
+    card('Most races', r.racer ? num(r.racer.races) : '-', r.racer ? nameOf(r.racer.id, r.racer.name) : '', r.racer ? () => go('players', { id: r.racer.id }) : null),
+    card('Biggest spender', r.bigSpender ? money(r.bigSpender.amount, r.c) : '-', r.bigSpender ? nameOf(r.bigSpender.uid, r.bigSpender.name) : '', r.bigSpender ? () => go('players', { id: r.bigSpender.uid }) : null),
+  ];
+  return h('div.fields', { style: `grid-template-columns:repeat(auto-fit,minmax(${small ? 150 : 170}px,1fr))` }, small ? list.slice(0, 4) : list);
+}
+function milestoneBar(total) {
+  const reached = MILESTONES.filter(m => total >= m), next = MILESTONES.find(m => total < m);
+  const lastM = reached[reached.length - 1] || 0, p = next ? Math.min(100, (total - lastM) / (next - lastM) * 100) : 100;
+  return h('div.stack', { style: 'gap:8px' },
+    h('div.row.between', {}, h('b', {}, reached.length ? `${num(lastM)} players reached!` : 'First milestone: 100 players'), next ? h('span.faint', {}, `${num(next - total)} more to ${num(next)}`) : h('span.tag.y.goaldone', {}, 'ALL REACHED')),
+    h('div.track', { style: 'height:10px' }, h('i', { style: `width:${Math.max(p, 1)}%;background:var(--accent)` })),
+    h('div.chips', {}, MILESTONES.slice(0, Math.max(6, reached.length + 2)).map(m => h('span.tag', { class: total >= m ? 'y' : '' }, `${total >= m ? '★ ' : ''}${num(m)}`))));
+}
+async function records(v, live) {
+  const ms = h('div.card.stack', {}, loading()), rec = h('div.card.stack', {}, loading());
+  v.replaceChildren(head('Hall of Fame', 'Your best days, your top players and the milestones on the way. Days: the last 90.'), ms, rec);
+  const r = await readRecords(); if (!live()) return;
+  ms.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Milestones'), h('span.faint', {}, `${num(r.total)} players so far`)), milestoneBar(r.total));
+  rec.replaceChildren(h('h2', {}, 'Records'), recordCards(r, false), h('p.faint', {}, 'Earnings: ads are estimated from your eCPM (Earnings page). Tap a player record to open the player.'));
+}
+
+// ------------------------------------------------------------------ ranked leaderboard (ranked_s{100 + season}, read by everyone)
+const SEASON_DAYS = 70, SEASON_RESTART = 100, DEFAULT_SEASON_START = Date.UTC(2026, 11, 2) / 1000;
+const TIER_NAMES = ['BRONZE', 'SILVER', 'GOLD', 'PLATINUM', 'DIAMOND', 'CROWN', 'ACE', 'CONQUEROR'], TIER_FLOORS = [0, 250, 500, 850, 1200, 1600, 2000, 2400];
+const tierOf = (points, place) => { if (points >= TIER_FLOORS[7] && place > 0 && place <= 500) return 7; let t = 0; for (let k = 1; k < 7; k++) if (points >= TIER_FLOORS[k]) t = k; if (points >= TIER_FLOORS[7]) t = 6; return t; };
+async function seasonNow() {
+  let start = DEFAULT_SEASON_START;
+  try { const s = await fb.getDoc(ref('config', 'season')); const x = s.exists() ? Number(s.data().start) : 0; if (x > start) start = x; } catch { /* default */ }
+  return { start, current: Math.max(1, Math.floor((nowSec() - start) / (SEASON_DAYS * 86400)) + 1) };
+}
+async function ranked(v, live, onLeave) {
+  const { start, current } = await seasonNow();
+  let season = current, rows = [];
+  const tabs = h('div.tabs', { style: 'margin:0' }), box = h('div.card.stack', {}, loading()), info = h('p.faint', {});
+  v.replaceChildren(head('Ranked', 'The top 100 of each ranked season, live. Big jumps in points are marked so cheaters stand out.', h('span.livepill', {}, h('i'), 'LIVE')),
+    h('div.card.stack', { style: 'margin-bottom:16px' }, h('div.row.between', {}, tabs, info)), box);
+  let stop = null; onLeave(() => stop && stop());
+  const memKey = s => `hippoAdmin.ranked.${s}`;
+  function watch() {
+    if (stop) stop();
+    tabs.replaceChildren(...Array.from({ length: current }, (_, i) => current - i).slice(0, 6).map(s => h('button.tab', { class: season === s ? 'on' : '', onclick: () => { season = s; box.replaceChildren(loading()); watch(); } }, s === current ? `Season ${s} (now)` : `Season ${s}`)));
+    const sStart = start + (season - 1) * SEASON_DAYS * 86400, elapsed = Math.max(1, Math.min(SEASON_DAYS, (nowSec() - sStart) / 86400));
+    info.textContent = season === current ? `Day ${Math.ceil(elapsed)} of ${SEASON_DAYS} · ${Math.max(0, Math.ceil(SEASON_DAYS - elapsed))} days left` : 'Finished season';
+    stop = fb.onSnapshot(fb.query(col(`ranked_s${SEASON_RESTART + season}`), fb.orderBy('score', 'desc'), fb.limit(100)), snap => {
+      if (!live()) return;
+      let seen = {}; try { seen = JSON.parse(localStorage.getItem(memKey(season)) || '{}'); } catch { /* fresh */ }
+      // an outlier is far ahead of the normal top players: 2.5x the middle player's RP (and 500+ RP), or a jump of 600+ RP in under a day
+      const all = snap.docs.map(d => Number(d.data().score) || 0).sort((a, b) => a - b), mid = all.length ? all[Math.floor(all.length / 2)] : 0;
+      rows = snap.docs.map((d, i) => { const x = d.data(); learn(d.id, x); const pts = Number(x.score) || 0, was = seen[d.id];
+        const far = all.length >= 10 && pts >= 500 && pts > mid * 2.5, jump = was && was.p !== undefined && pts - was.p > 600 && nowSec() - was.t < 86400;
+        return { id: d.id, ...x, pts, place: i + 1, gained: was && was.p !== undefined ? pts - was.p : null, flag: jump ? `+${num(pts - was.p)} RP in under a day` : far ? `${(pts / Math.max(mid, 1)).toFixed(1)}x the middle player · ${Math.round(pts / elapsed)} RP a day` : null }; });
+      // remember what was seen, at most once an hour per player, so "gained" means since the admin last looked
+      const next = { ...seen }; for (const r of rows) if (!seen[r.id] || nowSec() - seen[r.id].t > 3600) next[r.id] = { p: r.pts, t: nowSec() };
+      try { localStorage.setItem(memKey(season), JSON.stringify(next)); } catch { /* full */ }
+      draw();
+    }, e => box.replaceChildren(h('div.note.danger', {}, friendly(e))));
+  }
+  function draw() {
+    const flagged = rows.filter(r => r.flag).length;
+    box.replaceChildren(h('div.row.between', {}, h('h2', {}, `Top ${num(rows.length)}`), h('div.row', {}, flagged ? h('span.tag.r', {}, `${flagged} to check`) : h('span.tag.g', {}, 'nothing odd'),
+      h('button.btn.small', { onclick: () => { if (!rows.length) return toast('Nobody yet.', true); csv([['Place', 'Player', 'ID', 'RP', 'Tier', 'Level', 'Last seen', 'Check'], ...rows.map(r => [r.place, nameOf(r.id, r.name), r.id, r.pts, TIER_NAMES[tierOf(r.pts, r.place)], r.level || '', whenText(r.seen), r.flag || ''])], `hippo-ranked-s${season}`); } }, 'Export CSV'))),
+      rows.length ? h('div.scroll.tall', {}, h('table', {}, h('thead', {}, h('tr', {}, ['#', 'Player', 'RP', 'Tier', 'Level', 'Last seen', 'Since you looked', ''].map((x, i) => h(i === 2 || i === 4 || i === 6 ? 'th.n' : 'th', {}, x)))),
+        h('tbody', {}, rows.map(r => h('tr.link', { onclick: () => go('players', { id: r.id }) }, h('td.mono', {}, String(r.place)),
+          h('td', {}, h('div.name', {}, nameOf(r.id, r.name)), h('div.faint.mono', {}, showId(r.id))), h('td.n.mono', {}, h('b', {}, num(r.pts))),
+          h('td', {}, h('span.tag', { class: tierOf(r.pts, r.place) >= 6 ? 'y' : '' }, TIER_NAMES[tierOf(r.pts, r.place)])), h('td.n.mono', {}, r.level || '-'), h('td', {}, seenText(r.seen)),
+          h('td.n.mono', {}, r.gained ? (r.gained > 0 ? `+${num(r.gained)}` : num(r.gained)) : h('span.faint', {}, '-')),
+          h('td', {}, r.flag ? h('span.tag.r', { title: 'Much faster than normal play: worth a look' }, `CHECK · ${r.flag}`) : null)))))) : empty('Nobody has ranked points this season yet.'),
+      h('p.faint', {}, 'CHECK: 2.5 times the RP of the middle player in the top 100, or 600+ RP in under a day since you last looked. It is a hint, not proof: open the player and look before you act. "Since you looked" is counted in this browser.'));
+  }
+  watch();
+  onLeave(onNames(() => { if (live() && rows.length) draw(); }));
+}
+
+// ------------------------------------------------------------------ a player's story, newest first (on the player page)
+async function playerTimeline(u, box, live) {
+  const safe = p => p.catch(() => null);
+  const [stats, buys, frees, mails, tickets] = await Promise.all([
+    safe(fb.getDoc(ref('stats_players', u.id))), safe(fb.getDocs(fb.query(col('purchases'), fb.where('uid', '==', u.id)))), safe(fb.getDocs(fb.query(col('free_passes'), fb.where('uid', '==', u.id)))),
+    safe(fb.getDocs(fb.query(col('mail'), fb.where('to', '==', u.id), fb.limit(50)))), safe(fb.getDocs(fb.query(col('support'), fb.where('uid', '==', u.id), fb.limit(50))))]);
+  if (!live()) return;
+  const ev = [];
+  const sec = x => { if (!x) return 0; if (typeof x.toMillis === 'function') return Math.floor(x.toMillis() / 1000); if (typeof x.seconds === 'number') return x.seconds; const n = Number(x); return n > 1e12 ? Math.floor(n / 1000) : n; };
+  const st = stats && stats.exists() ? stats.data() : null;
+  if (st && st.firstDay) { const k = String(st.firstDay); ev.push({ at: Date.UTC(+k.slice(0, 4), +k.slice(4, 6) - 1, +k.slice(6)) / 1000 - 19800, icon: '★', text: 'First played the game', tag: 'g' }); }
+  if (buys) buys.docs.forEach(d => { const x = d.data(); ev.push({ at: sec(x.at), icon: '₹', text: `Bought ${x.kind === 'pass' ? 'HIPPO PASS' : `${num(x.pearls)} Pearls`} for ${x.amount ? money(x.amount, x.currency) : x.price || '?'}${x.restored === 'yes' ? ' (bought before tracking)' : ''}`, tag: 'y' }); });
+  if (frees) frees.docs.forEach(d => { const x = d.data(); ev.push({ at: sec(x.at), icon: '▶', text: `Took free pass #${x.number || '?'} (5 ads)`, tag: 'b' }); });
+  if (mails) mails.docs.forEach(d => { const x = d.data(); const g = [x.pearls && `${num(x.pearls)} Pearls`, x.bubbles && `${num(x.bubbles)} Bubbles`, x.level && `Level ${x.level}`, x.rp && `${x.rp} RP`].filter(Boolean).join(', '); ev.push({ at: sec(x.sentAt), icon: '✉', text: `You sent "${x.title || 'Mail'}"${g ? `: ${g}` : ''}`, tag: '' }); });
+  if (tickets) tickets.docs.forEach(d => { const x = d.data(); ev.push({ at: sec(x.at), icon: '?', text: `Support message (${x.topic || 'OTHER'}, ${x.status || 'open'}): ${String(x.text || x.message || '').slice(0, 90)}${String(x.text || x.message || '').length > 90 ? '...' : ''}`, tag: x.status === 'open' ? 'r' : '' }); });
+  try { const { current } = await seasonNow(); const r = await fb.getDoc(ref(`ranked_s${SEASON_RESTART + current}`, u.id)); if (r.exists()) ev.push({ at: Number(r.data().seen) || 0, icon: '♛', text: `Ranked season ${current}: ${num(Number(r.data().score) || 0)} RP (${TIER_NAMES[tierOf(Number(r.data().score) || 0, 0)]})`, tag: 'y' }); } catch { /* not ranked */ }
+  if (!live()) return;
+  if (st && st.lastAt) ev.push({ at: Number(st.lastAt), icon: '●', text: `Last game report: ${hours(st.seconds)} played in total, level ${st.level || '-'}`, tag: '' });
+  ev.sort((a, b) => b.at - a.at);
+  box.replaceChildren(h('div.faint', {}, 'Timeline'), ev.length ? h('div.timeline', {}, ev.slice(0, 60).map(e => h('div.tl', {}, h('span.tldot', { class: e.tag ? `t${e.tag}` : '' }, e.icon), h('div.grow', {}, h('div', {}, e.text), h('div.faint', {}, e.at ? `${whenText(e.at)} · ${seenText(e.at)}` : ''))))) : h('div.name', {}, 'Nothing yet'));
+}
+
 // ------------------------------------------------------------------ the frame
 const NAV = [
   ['', [['dashboard', 'Dashboard', 'home'], ['live', 'Live Board', 'pulse'], ['analytics', 'Analytics', 'chart'], ['support', 'Help & Support', 'help']]],
+  ['GROWTH', [['weekly', 'Weekly Report', 'calendar'], ['goals', 'Goals', 'target'], ['records', 'Hall of Fame', 'trophy'], ['ranked', 'Ranked', 'medal']]],
   ['SEND', [['gift', 'Send Gift / Mail', 'gift'], ['notify', 'Notification', 'bell'], ['history', 'Sent Mail', 'mail'], ['winback', 'Win Back', 'back'], ['besttime', 'Best Time', 'clock']]],
   ['COMMUNITY', [['forms', 'Creator Forms', 'form'], ['creators', 'Creators', 'star'], ['partners', 'Partners', 'crown'], ['players', 'Players', 'users']]],
   ['MONEY', [['earnings', 'Earnings', 'coin'], ['purchases', 'Purchases', 'cart'], ['freepass', 'Free Pass', 'ticket']]],
   ['GAME', [['rivers', 'Rivers', 'river'], ['reports', 'Reports', 'flag'], ['settings', 'Game Settings', 'gear'], ['log', 'Activity Log', 'log']]],
 ];
-const PAGES = { dashboard, live: liveBoard, analytics, support, gift: v => composer(v, false), notify: v => composer(v, true), history, forms, creators: v => people(v, 'creators'), partners: v => people(v, 'partners'), players, rivers, reports, settings, log: activity, purchases, earnings, winback, besttime, freepass };
+const PAGES = { dashboard, live: liveBoard, analytics, support, gift: v => composer(v, false), notify: v => composer(v, true), history, forms, creators: v => people(v, 'creators'), partners: v => people(v, 'partners'), players, rivers, reports, settings, log: activity, purchases, earnings, winback, besttime, freepass, weekly, goals: goalsPage, records, ranked };
 let view, side, pendingBadge, supportBadge, prefill = null, leaveWork = [];
 function go(page, data) { prefill = data || null; if (location.hash.slice(1) === page) route(); else location.hash = page; }
 function shell() {
@@ -862,7 +1125,8 @@ async function dashboard(v, live, onLeave) {
   // Live: the waiting forms and the last actions come by listener; the counts are re-counted on the server every 30 s.
   const stats = h('div.stats'), formsBox = h('div.card.stack', {}, loading()), logsBox = h('div.card.stack', {}, loading());
   const healthBox = h('div.card.stack', { style: 'margin-bottom:16px' }, h('h2', {}, 'Health'), loading());
-  v.replaceChildren(head('Dashboard', 'Everything about the game in one place.', h('span.livepill', {}, h('i'), 'LIVE')), stats, healthBox,
+  const goalsBox = h('div.card.stack', {}, h('h2', {}, 'Goals'), loading()), fameBox = h('div.card.stack', {}, h('h2', {}, 'Hall of Fame'), loading());
+  v.replaceChildren(head('Dashboard', 'Everything about the game in one place.', h('span.livepill', {}, h('i'), 'LIVE')), stats, healthBox, h('div.two', { style: 'margin-bottom:16px' }, goalsBox, fameBox),
     h('div.two', {}, formsBox, h('div.stack', {},
       h('div.card.stack', {}, h('h2', {}, 'Quick actions'), h('div.row', {}, h('button.btn.gold', { onclick: () => go('gift') }, icon('gift'), 'Send gift'), h('button.btn', { onclick: () => go('notify') }, icon('bell'), 'Notification'), h('button.btn', { onclick: () => go('analytics') }, icon('chart'), 'Analytics'), h('button.btn', { onclick: () => go('support') }, icon('help'), 'Support'), h('button.btn', { onclick: () => go('partners') }, icon('crown'), 'Add partner'))),
       logsBox)));
@@ -890,6 +1154,15 @@ async function dashboard(v, live, onLeave) {
     logsBox.replaceChildren(h('h2', {}, 'Last actions'), logs.length ? h('div.list', {}, logs.map(l => h('div.item', {}, h('div.grow', {}, h('div.name', {}, l.action), h('div.faint', {}, whenText(l.at)))))) : h('p.faint', {}, 'Nothing yet.'));
   }, e => logsBox.replaceChildren(h('div.note.danger', {}, friendly(e)))));
   drawHealth(healthBox, live).catch(e => { console.warn(e); healthBox.replaceChildren(h('h2', {}, 'Health'), h('p.faint', {}, 'Could not check right now.')); });
+  (async () => {
+    const [goals, got] = await Promise.all([readGoals(), goalValues()]);
+    if (!live()) return;
+    goalsBox.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Goals'), h('button.btn.small.ghost', { onclick: () => go('goals') }, 'Edit')), goalBars(goals, got) || h('p.faint', {}, 'No goals yet. Set targets on the Goals page and watch them fill up.'));
+  })().catch(e => { console.warn(e); goalsBox.replaceChildren(h('h2', {}, 'Goals'), h('p.faint', {}, 'Could not load right now.')); });
+  (async () => {
+    const r = await readRecords(); if (!live()) return;
+    fameBox.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Hall of Fame'), h('button.btn.small.ghost', { onclick: () => go('records') }, 'All records')), milestoneBar(r.total), recordCards(r, true));
+  })().catch(e => { console.warn(e); fameBox.replaceChildren(h('h2', {}, 'Hall of Fame'), h('p.faint', {}, 'Could not load right now.')); });
   const healthTimer = setInterval(() => { if (live() && !document.hidden) drawHealth(healthBox, live).catch(console.warn); }, 300000);
   await counts();
   const timer = setInterval(() => { if (live() && !document.hidden) counts().catch(console.warn); }, 30000);
@@ -1116,7 +1389,8 @@ async function players(v, live, onLeave) {
     const again = () => open(u);
     const stat = (k, val) => h('div', {}, h('div.faint', {}, k), h('div.name', {}, val));
     // live: the heartbeat (level, last seen, home or racing) and the game's stats report, as they change
-    const liveFields = h('div.fields'), statsBox = h('div.fields'), buysBox = h('div.stack', { style: 'gap:6px' }), freeBox = h('div.stack', { style: 'gap:6px' });
+    const liveFields = h('div.fields'), statsBox = h('div.fields'), buysBox = h('div.stack', { style: 'gap:6px' }), freeBox = h('div.stack', { style: 'gap:6px' }), timelineBox = h('div.stack', { style: 'gap:6px' }, h('div.faint', {}, 'Timeline'), loading());
+    playerTimeline(u, timelineBox, live).catch(e => { console.warn(e); timelineBox.replaceChildren(); });
     stopView.push(fb.onSnapshot(fb.query(col('free_passes'), fb.where('uid', '==', u.id)), snap => {
       if (!live()) return;
       const list = snap.docs.map(d => d.data()).sort((a, b) => Number(b.at) - Number(a.at));
@@ -1131,7 +1405,9 @@ async function players(v, live, onLeave) {
       buysBox.replaceChildren(h('div.faint', {}, 'Purchases'), list.length ? h('div.chips', {}, list.map(r => h('span.tag', { class: r.kind === 'pass' ? 'y' : 'b', title: r.order || '' },
         `${r.kind === 'pass' ? 'HIPPO PASS' : `${num(r.pearls)} Pearls`} · ${r.amount ? money(r.amount, r.currency) : r.price || ''} · ${whenText(Math.floor(Number(r.at) / 1000))}`))) : h('div.name', {}, 'None yet'));
     }, () => buysBox.replaceChildren()));
-    const drawLiveFields = () => { if (!live()) return; const on = onlineNow(u); liveFields.replaceChildren(stat('Level', u.level || '-'), stat('Rank Points', Number(u.rp) >= 0 ? u.rp : 'Not ranked'), stat('Last seen', on ? 'online now' : seenText(u.seen)), stat('Now', !on ? 'Offline' : u.state === 'race' ? `Racing ${u.river || ''}` : 'Home')); };
+    let seasonRp = null;
+    seasonNow().then(({ current }) => fb.getDoc(ref(`ranked_s${SEASON_RESTART + current}`, u.id))).then(d => { if (d && d.exists()) { seasonRp = Number(d.data().score) || 0; drawLiveFields(); } }).catch(() => {});
+    const drawLiveFields = () => { if (!live()) return; const on = onlineNow(u); liveFields.replaceChildren(stat('Level', u.level || '-'), stat('Rank Points', Number(u.rp) >= 0 ? u.rp : seasonRp !== null ? num(seasonRp) : 'Not ranked'), stat('Last seen', on ? 'online now' : seenText(u.seen)), stat('Now', !on ? 'Offline' : u.state === 'race' ? `Racing ${u.river || ''}` : 'Home')); };
     drawLiveFields();
     stopView.push(fb.onSnapshot(ref('users', u.id), snap => { if (snap.exists()) { Object.assign(u, snap.data()); drawLiveFields(); } }, console.warn));
     stopView.push(fb.onSnapshot(ref('stats_players', u.id), snap => {
@@ -1147,7 +1423,7 @@ async function players(v, live, onLeave) {
     const tick = setInterval(drawLiveFields, 5000); stopView.push(() => clearInterval(tick));
     out.replaceChildren(h('div.card.stack', {},
       h('div.row', {}, avatar(u.name, image), h('div.grow', {}, h('h2', {}, nameOf(u.id, u.name)), h('div.faint.mono', {}, `ID ${showId(u.id)}`)), isC ? h('span.tag.p', {}, 'Creator') : null, isP ? h('span.tag.y', {}, 'Partner') : null, banned ? h('span.tag.r', {}, 'Photo banned') : null),
-      liveFields, statsBox, buysBox, freeBox,
+      liveFields, statsBox, buysBox, freeBox, timelineBox,
       h('div.row', {},
         h('button.btn.gold', { onclick: () => go('gift', { id: u.id }) }, icon('gift'), 'Send gift'),
         h(`button.btn.${isC ? 'bad' : 'go'}`, { onclick: act(async () => { if (!await ask({ title: isC ? 'Remove Creator?' : 'Make Creator?', body: u.name || showId(u.id), danger: isC })) return; await (isC ? revoke : grant)('creators', u.id); toast('Done'); await again(); }) }, isC ? 'Remove Creator' : 'Make Creator'),
@@ -1700,7 +1976,7 @@ async function analytics(v, live, onLeave) {
       geoRows.length ? h('div.meters', {}, geoRows.slice(0, 20).map(r => h('div.meter', {}, h('span.mflag', { 'aria-hidden': 'true' }, flag(r.c)), h('span.mname', {}, countryName(r.c)), h('span.track', {}, h('i', { style: `width:${Math.max(r.n / big * 100, 2)}%` })), h('b.mono', {}, num(r.n)), h('span.faint.mono.pct', {}, `${Math.round(r.n / sum * 100)}%`)))) : empty('No data yet.'));
   }
   let newestVer = '';
-  watchVersions(listen, (rows, newest) => { versions = rows; newestVer = newest; drawHealth(); });
+  watchVersions((rows, newest) => { versions = rows; newestVer = newest; drawHealth(); }, live, onLeave);
 
   // ---------------------------------------------------------------- players coming back (changes slowly: every 5 minutes)
   let back = { d1: null, d7: null };
@@ -2110,14 +2386,14 @@ async function liveBoard(v, live, onLeave) {
     const rows = snap.docs.map(d => ({ id: d.id, n: d.data().n || 0 }));
     countries.body.replaceChildren(hbars(rows.filter(r => r.id.startsWith('c_')).sort((a, b) => b.n - a.n).slice(0, 8).map(r => ({ label: `${flag(r.id.slice(2))} ${countryName(r.id.slice(2))}`, value: r.n })), '#5c5c64', 'No data yet.'));
   });
-  watchVersions(listen, (vs, newest, total) => {
+  watchVersions((vs, newest, total) => {
     const palette = ['#d6b47a', '#a1a1aa', '#71717a', '#52525b', '#3f3f46'];
     const parts = vs.slice(0, 4).map((r, i) => ({ label: `v${r.v}${r.v === newest ? ' · latest' : ''}`, value: r.n, color: r.v === newest ? '#d6b47a' : palette[Math.min(i + 1, 4)] }));
     if (vs.length > 4) parts.push({ label: 'Older', value: vs.slice(4).reduce((s, r) => s + r.n, 0), color: '#3f3f46' });
     const old = vs.filter(r => r.v !== newest).reduce((s, r) => s + r.n, 0), onNew = total - old;
     versions.body.replaceChildren(...(vs.length ? [donut(parts, newest ? `${Math.round(onNew / Math.max(total, 1) * 100)}%` : '-', newest ? `on v${newest}` : 'players'),
       h('p.faint', {}, old ? `${num(old)} of ${num(total)} players today are on an older version.` : `All ${num(total)} players today are on the latest version.`)] : [empty('No data yet.')]));
-  });
+  }, live, onLeave);
 
   // ---------------------------------------------------------------- go
   const tickClock = () => { clock.textContent = new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: 'numeric', minute: '2-digit', second: '2-digit' }) + ' IST'; };

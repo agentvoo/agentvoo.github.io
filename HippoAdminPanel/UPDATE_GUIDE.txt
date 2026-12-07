@@ -1,3 +1,54 @@
+HIPPO ADMIN PANEL - UPDATE v12 (Growth)
+=======================================
+
+NEW MENU GROUP: GROWTH
+1. WEEKLY REPORT - the last 7 finished days against the 7 before: players a day, new players,
+   hours, minutes per player, races, ads, ad earnings, purchase earnings, total earnings,
+   day 1 retention. Green arrow = better, red = worse. Day by day bars against the same
+   weekday last week. Export CSV.
+2. GOALS - set targets (players today, new players today, total players, earnings this
+   month, day 1 retention %). Progress bars fill up; "REACHED!" glows when you hit one.
+   Also shown on the Dashboard. Every admin sees the same goals.
+3. HALL OF FAME - milestones (100, 250, 500, 1k, 2.5k, 5k, 10k ... 1M players) with
+   "N more to the next", and records: most players in a day, most new players, best earning
+   day, most hours in a day (last 90 days), who played the longest, most races, biggest
+   spender. A short version is on the Dashboard.
+4. RANKED - live top 100 of each ranked season (pick the season), with RP, tier, level,
+   last seen and "since you looked". CHECK marks players far ahead of everyone (2.5x the
+   middle player) or who jumped 600+ RP in under a day - a hint to look, not proof.
+   Tap a player to open them. Export CSV.
+5. PLAYER PAGE > TIMELINE - the player's whole story, newest first: first day, purchases,
+   free passes, mails/gifts you sent, support messages, ranked points, last report.
+   The player page also shows their ranked points for the current season.
+
+FIXES
+- Live Board > Game versions now refreshes properly.
+- Panel reads less: purchases are read once and shared by pages for 5 minutes.
+
+TO UPDATE: upload website/js/app.js AND website/style.css to GitHub, then Cmd+Shift+R.
+RULES: NO change. Your v11 rules are enough (goals are saved in config, which admins can
+already write).
+
+------------------------------------------------------------------
+10k / 20k / 40k DOWNLOADS - WILL THE PANEL GO DOWN?
+- NO. The panel is a static website on GitHub Pages. It never "goes down" because of players.
+- Every big number (players, versions, countries, earnings, active users) is counted by the
+  Firebase server (count / sum), not by downloading every player. Lists are capped
+  (top 100, newest 5000), so pages stay fast at 10k, 40k or 100k players.
+- Finished days are saved in your browser, so old days are read only once.
+
+THE REAL LIMIT IS FIREBASE, NOT THE PANEL (important):
+- Free Spark plan = 50,000 reads and 20,000 writes per DAY for the whole project.
+- The GAME writes stats every minute while someone plays. Around 300-1,000 players a day
+  the free writes run out, and then the game stops saving (and the panel shows old data)
+  until midnight US time.
+- Before you reach about 10k downloads, switch Firebase to the BLAZE plan (pay as you go):
+  Firebase console > bottom left "Spark" > Upgrade > Blaze, and set a budget alert
+  (for example Rs 500/month) so there are no surprises. At 10k-40k downloads the cost is
+  usually small (a few hundred rupees a month), and the first 50k reads / 20k writes each
+  day stay free.
+
+------------------------------------------------------------------
 HIPPO ADMIN PANEL - UPDATE v11.1 (fix)
 =====================================
 - Analytics > Live activity (and Playing now, and Live Board > Just now): the list no longer
