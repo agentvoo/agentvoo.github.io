@@ -1,3 +1,12 @@
+HIPPO ADMIN PANEL - UPDATE v11.1 (fix)
+=====================================
+- Analytics > Live activity (and Playing now, and Live Board > Just now): the list no longer
+  jumps back to the top every time a report arrives, so you can scroll through it.
+  Live activity now keeps the last 100 reports.
+- To update: upload website/js/app.js to GitHub, then Cmd+Shift+R. Rules unchanged
+  (if you have not published the v11 firestore.rules yet, do that too).
+
+------------------------------------------------------------------
 HIPPO ADMIN PANEL - UPDATE v11 (Free Pass)
 ==========================================
 

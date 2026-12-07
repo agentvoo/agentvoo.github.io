@@ -1346,6 +1346,13 @@ function seenText(sec) {
   if (s < 86400) return `${Math.floor(s / 3600)} h ago`; const dd = Math.floor(s / 86400); return dd === 1 ? '1 day ago' : `${dd} days ago`;
 }
 const chunks = (list, n) => Array.from({ length: Math.ceil(list.length / n) }, (_, i) => list.slice(i * n, i * n + n));
+/** Redraws a box without losing where its scrolling list was: a live list that jumps to the top on every update can't be read. */
+function keepScroll(box, selector, redraw) {
+  const old = box.querySelector(selector), top = old ? old.scrollTop : 0;
+  redraw();
+  const now = box.querySelector(selector);
+  if (now && top) now.scrollTop = top;
+}
 function csv(rows, name = 'hippo-top-players') {
   const cell = x => { const s = String(x ?? ''); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
   const blob = new Blob([rows.map(r => r.map(cell).join(',')).join('\n')], { type: 'text/csv' });
@@ -1479,11 +1486,11 @@ async function analytics(v, live, onLeave) {
     const shown = presenceCapped && serverLive !== null ? serverLive : list.length;
     liveTile.b.textContent = presenceCapped && serverLive !== null ? num(serverLive) : num(list.length) + (presenceCapped ? '+' : '');
     liveTile.small.textContent = `${num(racing)} racing · ${num(Math.max(0, list.length - racing))} on home`;
-    now.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Playing now'), h('span.tag.g', {}, `${num(shown)} online`)),
+    keepScroll(now, '.livelist', () => now.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Playing now'), h('span.tag.g', {}, `${num(shown)} online`)),
       list.length ? h('div.list.livelist', {}, list.slice(0, 60).map(u => h('button.item.linkrow', { onclick: () => go('players', { id: u.id }) }, h('span.dot.on', { 'aria-hidden': 'true' }), avatar(nameOf(u.id, u.name)),
         h('div.grow', {}, h('div.name', {}, nameOf(u.id, u.name)), h('div.faint', {}, u.state === 'race' ? `Racing ${u.river || ''}`.trim() : 'On home screen', ` · Lv ${levelOf(u.id, u.level)}`)),
         h('span.tag', { class: u.state === 'race' ? 'g' : 'b' }, u.state === 'race' ? 'race' : 'home'), h('span.faint.mono', {}, seenText(u.seen))))) : empty('Nobody is online right now.'),
-      ...(list.length > 60 ? [h('p.faint', {}, `+${num(list.length - 60)} more players online`)] : []));
+      ...(list.length > 60 ? [h('p.faint', {}, `+${num(list.length - 60)} more players online`)] : [])));
   }
 
   // ---------------------------------------------------------------- the totals (counted and summed on the server)
@@ -1550,7 +1557,7 @@ async function analytics(v, live, onLeave) {
   // stats_players ordered by lastAt: the newest reports. Each change shows what that player added since their last one.
   const was = new Map(), events = [];
   let feedReady = false;
-  listen(fb.query(col('stats_players'), fb.orderBy('lastAt', 'desc'), fb.limit(40)), snap => {
+  listen(fb.query(col('stats_players'), fb.orderBy('lastAt', 'desc'), fb.limit(100)), snap => {
     for (const ch of snap.docChanges()) {
       if (ch.type === 'removed') continue;
       const u = { id: ch.doc.id, ...ch.doc.data() }, before = was.get(u.id);
@@ -1559,7 +1566,7 @@ async function analytics(v, live, onLeave) {
       const d = before ? { seconds: (u.seconds || 0) - (before.seconds || 0), ads: (u.ads || 0) - (before.ads || 0), races: (u.races || 0) - (before.races || 0) } : null;
       events.unshift({ u, d, at: Number(u.lastAt) || nowSec(), fresh: true });
     }
-    events.sort((a, b) => b.at - a.at); events.splice(40);
+    events.sort((a, b) => b.at - a.at); events.splice(100);
     if (feedReady) totalsChanged();
     feedReady = true; drawFeed();
   });
@@ -1569,9 +1576,9 @@ async function analytics(v, live, onLeave) {
       const bits = [e.d.seconds > 0 ? `+${hours(e.d.seconds)} played` : null, e.d.races > 0 ? `+${e.d.races} race${e.d.races > 1 ? 's' : ''}` : null, e.d.ads > 0 ? `+${e.d.ads} ad${e.d.ads > 1 ? 's' : ''}` : null].filter(Boolean);
       return bits.length ? bits.join(' · ') : 'came back';
     };
-    feed.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Live activity'), h('span.faint', {}, 'game reports, as they arrive')),
-      events.length ? h('div.list.livelist', {}, events.slice(0, 25).map(e => h('button.item.linkrow', { class: e.fresh ? 'flash' : '', onclick: () => go('players', { id: e.u.id }) }, avatar(nameOf(e.u.id, online.get(e.u.id)?.name, e.u.name)),
-        h('div.grow', {}, h('div.name', {}, nameOf(e.u.id, online.get(e.u.id)?.name, e.u.name), ' ', h('span.faint', {}, `${flag(e.u.country)} Lv ${levelOf(e.u.id, online.get(e.u.id)?.level, e.u.level)}`)), h('div.faint', {}, what(e))), h('span.faint.mono', {}, seenText(e.at))))) : empty('No data yet.'));
+    keepScroll(feed, '.livelist', () => feed.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Live activity'), h('span.faint', {}, 'game reports, as they arrive')),
+      events.length ? h('div.list.livelist', {}, events.slice(0, 100).map(e => h('button.item.linkrow', { class: e.fresh ? 'flash' : '', onclick: () => go('players', { id: e.u.id }) }, avatar(nameOf(e.u.id, online.get(e.u.id)?.name, e.u.name)),
+        h('div.grow', {}, h('div.name', {}, nameOf(e.u.id, online.get(e.u.id)?.name, e.u.name), ' ', h('span.faint', {}, `${flag(e.u.country)} Lv ${levelOf(e.u.id, online.get(e.u.id)?.level, e.u.level)}`)), h('div.faint', {}, what(e))), h('span.faint.mono', {}, seenText(e.at))))) : empty('No data yet.')));
     events.forEach(e => { e.fresh = false; });
   }
 
@@ -2094,7 +2101,7 @@ async function liveBoard(v, live, onLeave) {
   }
   function drawTicker() {
     const what = e => !e.d ? `${hours(e.u.seconds)} played in total` : [e.d.seconds > 0 ? `+${hours(e.d.seconds)} played` : null, e.d.races > 0 ? `+${e.d.races} race${e.d.races > 1 ? 's' : ''}` : null, e.d.ads > 0 ? `+${e.d.ads} ad${e.d.ads > 1 ? 's' : ''}` : null].filter(Boolean).join(' · ') || 'came back';
-    ticker.body.replaceChildren(events.length ? h('div.list.ticker', {}, events.slice(0, 12).map(e => h('button.item.linkrow', { class: e.fresh ? 'flash' : '', onclick: () => go('players', { id: e.u.id }) }, avatar(nameOf(e.u.id, online.get(e.u.id)?.name, e.u.name)), h('div.grow', {}, h('div.name', {}, nameOf(e.u.id, online.get(e.u.id)?.name, e.u.name), ' ', h('span.faint', {}, `${flag(e.u.country)} Lv ${levelOf(e.u.id, online.get(e.u.id)?.level, e.u.level)}`)), h('div.faint', {}, what(e))), h('span.faint.mono', {}, seenText(e.at))))) : empty('No data yet.'));
+    keepScroll(ticker.body, '.ticker', () => ticker.body.replaceChildren(events.length ? h('div.list.ticker', {}, events.slice(0, 30).map(e => h('button.item.linkrow', { class: e.fresh ? 'flash' : '', onclick: () => go('players', { id: e.u.id }) }, avatar(nameOf(e.u.id, online.get(e.u.id)?.name, e.u.name)), h('div.grow', {}, h('div.name', {}, nameOf(e.u.id, online.get(e.u.id)?.name, e.u.name), ' ', h('span.faint', {}, `${flag(e.u.country)} Lv ${levelOf(e.u.id, online.get(e.u.id)?.level, e.u.level)}`)), h('div.faint', {}, what(e))), h('span.faint.mono', {}, seenText(e.at))))) : empty('No data yet.')));
     events.forEach(e => { e.fresh = false; });
   }
 
