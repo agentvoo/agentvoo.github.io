@@ -34,6 +34,7 @@ const ICONS = {
   mail: 'M3 5h18v14H3zM3 6l9 7 9-7',
   gear: 'M12 15a3 3 0 100-6 3 3 0 000 6zM19 12l2-1-2-4-2 1-2-1-1-3H10L9 7 7 8 5 7l-2 4 2 1v2l-2 1 2 4 2-1 2 1 1 3h4l1-3 2-1 2 1 2-4-2-1z',
   log: 'M12 7v5l3 3M12 22a10 10 0 110-20 10 10 0 010 20z',
+  coin: 'M12 22a10 10 0 110-20 10 10 0 010 20zM15 8.5c-.6-1-1.7-1.5-3-1.5-1.8 0-3 1-3 2.3 0 3.2 6 1.7 6 4.9 0 1.3-1.3 2.3-3 2.3-1.4 0-2.6-.6-3.2-1.6M12 5.5v1.5M12 17v1.5',
   cart: 'M3 4h2l2.5 11h11L21 8H7M10 20a1 1 0 100-2 1 1 0 000 2zM18 20a1 1 0 100-2 1 1 0 000 2z',
   chart: 'M4 20V10M10 20V4M16 20v-7M22 20H2', pulse: 'M2 12h4l3-8 4 16 3-8h6', help: 'M3 14v-2a9 9 0 0118 0v2M3 14a2 2 0 012-2h1v7H5a2 2 0 01-2-2zM21 14a2 2 0 00-2-2h-1v7h1a2 2 0 002-2zM18 19c0 2-2 3-5 3', menu: 'M3 6h18M3 12h18M3 18h18', copy: 'M9 9h12v12H9zM5 15H3V3h12v2', trash: 'M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14',
 };
@@ -397,15 +398,163 @@ async function purchases(v, live, onLeave) {
   readActive(); readRetention();
 }
 
+// ------------------------------------------------------------------ earnings: ads (estimated from eCPM) + purchases
+// The game counts every ad it shows (by type, per player and per day). Earnings from ads are an estimate: those counts times
+// the eCPM (what 1,000 ads pay, from AdMob) set below, kept in config/earnings for every admin. Purchases come from the
+// purchases collection. AdMob and Play Console stay the official numbers.
+const AD_TYPES = [['rewarded', 'Rewarded'], ['interstitial', 'Interstitial'], ['banner', 'Banner'], ['native', 'Native']];
+const DEFAULT_ECPM = { rewarded: 60, interstitial: 40, banner: 5, native: 15, currency: 'INR' };
+const adEarn = (t, e) => AD_TYPES.reduce((s, [k]) => s + (Number(t[k]) || 0) * (Number(e[k]) || 0) / 1000, 0);
+async function earnings(v, live, onLeave) {
+  const stops = []; onLeave(() => stops.splice(0).forEach(s => { try { s(); } catch { /* gone */ } }));
+  let ecpm = { ...DEFAULT_ECPM }, days = [], allAds = null, buys = [], buysOk = true;
+  const tiles = h('div.stats'), setBox = h('div.card.stack'), chartBox = h('div.card.stack', {}, loading()), arpuBox = h('div.card.stack', {}, loading());
+  const geoBox = h('div.card.stack', {}, loading()), reportBox = h('div.card.stack');
+  v.replaceChildren(head('Earnings', 'Ads (estimated from your eCPM) plus purchases: per day, per player and per country.', h('span.livepill', {}, h('i'), 'LIVE')),
+    tiles, h('div.two', { style: 'margin-bottom:16px' }, chartBox, setBox), h('div.two', { style: 'margin-bottom:16px' }, arpuBox, reportBox), geoBox);
+  const cur = () => ecpm.currency || 'INR';
+  const m = x => money(x, cur());
+
+  // ---------------------------------------------------------------- eCPM settings
+  function drawSettings() {
+    const inputs = AD_TYPES.map(([k, l]) => [k, h('input', { type: 'number', min: 0, step: '0.01', inputmode: 'decimal', value: ecpm[k], 'aria-label': `${l} eCPM` }), l]);
+    const curIn = h('input', { value: cur(), maxlength: 3, 'aria-label': 'Currency', style: 'text-transform:uppercase' });
+    setBox.replaceChildren(h('h2', {}, 'Your eCPM'), h('p.faint', {}, 'What 1,000 ads of each type pay you. Find it in AdMob > Reports (eCPM per ad format). Saved for every admin.'),
+      h('div.fields', { style: 'grid-template-columns:repeat(2,minmax(0,1fr))' }, ...inputs.map(([, el, l]) => h('label.f', {}, h('span', {}, `${l} (per 1,000)`), el)), h('label.f', {}, h('span', {}, 'Currency'), curIn)),
+      h('button.btn.go', { onclick: act(async () => {
+        const next = { currency: (curIn.value.trim().toUpperCase() || 'INR').slice(0, 3) };
+        for (const [k, el] of inputs) { const n = Number(el.value); if (!(n >= 0) || n > 100000) return toast('eCPM must be a number from 0 to 100000.', true); next[k] = Math.round(n * 100) / 100; }
+        await fb.setDoc(ref('config', 'earnings'), next, { merge: true }); ecpm = { ...ecpm, ...next };
+        await logDo('eCPM saved', AD_TYPES.map(([k, l]) => `${l} ${next[k]}`).join(', ') + ` ${next.currency}`); toast('Saved'); drawAll();
+      }) }, 'Save eCPM'));
+  }
+
+  // ---------------------------------------------------------------- the numbers
+  const buysOn = key => buys.filter(r => String(r.day) === key && r.restored !== 'yes' && (r.currency || 'INR') === cur());
+  const buySum = list => list.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+  const dayRow = d => { const ads = adEarn(d.t, ecpm), b = buysOn(d.key), bs = buySum(b); return { ...d, ads, buys: bs, nBuys: b.length, total: ads + bs }; };
+  function drawAll() {
+    if (!days.length) return;
+    const rows = days.map(dayRow), today = rows[rows.length - 1], month = rows.filter(r => r.key.slice(0, 6) === dayKey().slice(0, 6));
+    const last = n => rows.slice(-n), sum = (list, f) => list.reduce((s, r) => s + r[f], 0);
+    const allAdE = allAds ? adEarn(allAds, ecpm) : null, allBuy = buySum(buys.filter(r => r.restored !== 'yes' && (r.currency || 'INR') === cur()));
+    const tile = (label, value, sub, c) => h('div.stat.flat', { style: `--c:${c}` }, h('b', {}, value), h('span', {}, label), sub ? h('small', {}, sub) : null);
+    tiles.replaceChildren(
+      tile('Today', m(today.total), `ads ${m(today.ads)} · buys ${m(today.buys)}`, 'var(--gold)'),
+      tile('Last 7 days', m(sum(last(7), 'total')), `ads ${m(sum(last(7), 'ads'))} · buys ${m(sum(last(7), 'buys'))}`, 'var(--gold)'),
+      tile('Last 30 days', m(sum(last(30), 'total')), `ads ${m(sum(last(30), 'ads'))} · buys ${m(sum(last(30), 'buys'))}`, 'var(--gold)'),
+      tile('This month', m(sum(month, 'total')), `ads ${m(sum(month, 'ads'))} · buys ${m(sum(month, 'buys'))}`, 'var(--gold)'),
+      tile('All time', allAdE === null ? '-' : m(allAdE + allBuy), allAdE === null ? '' : `ads ${m(allAdE)} · buys ${m(allBuy)}`, 'var(--green)'),
+      tile('Ads today', num(adsOf(today.t)), `${m(today.ads)} estimated`, 'var(--blue)'));
+    drawChart(rows); drawArpu(rows);
+  }
+  let chartMetric = 'total';
+  function drawChart(rows) {
+    const M = { total: ['Total', r => r.total], ads: ['Ads', r => r.ads], buys: ['Purchases', r => r.buys] };
+    const list = rows.slice(-30).map(r => ({ key: r.key, t: r }));
+    chartBox.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Earnings, last 30 days'),
+      h('div.tabs', { style: 'margin:0' }, Object.entries(M).map(([k, [l]]) => h('button.tab', { class: chartMetric === k ? 'on' : '', onclick: () => { chartMetric = k; drawChart(rows); } }, l)))),
+      dayChart(list, { name: M[chartMetric][0], get: M[chartMetric][1], text: x => m(x), axis: x => m(Math.round(x)) }),
+      h('p.faint', {}, `Ads are estimated: ad count × your eCPM ÷ 1,000. ${buysOk ? '' : 'Purchases need the new Firestore rules (see Purchases).'}`));
+  }
+  let mau = null;
+  function drawArpu(rows) {
+    const today = rows[rows.length - 1], last30 = rows.slice(-30);
+    const e30 = last30.reduce((s, r) => s + r.total, 0), players30 = last30.reduce((s, r) => s + r.t.players, 0);
+    const payers = new Set(buys.filter(r => r.restored !== 'yes').map(r => r.uid)).size, paid = buySum(buys.filter(r => r.restored !== 'yes' && (r.currency || 'INR') === cur()));
+    const box = (label, value, sub) => h('div.mini-stat', {}, h('b', {}, value), h('span', {}, label), sub ? h('small', {}, sub) : null);
+    arpuBox.replaceChildren(h('h2', {}, 'Per player'),
+      h('div.fields', { style: 'grid-template-columns:repeat(auto-fit,minmax(150px,1fr))' },
+        box('Per player today', today.t.players ? m(today.total / today.t.players) : '-', `ARPDAU · ${num(today.t.players)} players`),
+        box('Per player-day (30 days)', players30 ? m(e30 / players30) : '-', 'average day'),
+        box('Per player this month', mau ? m(rows.filter(r => r.key.slice(0, 6) === dayKey().slice(0, 6)).reduce((s, r) => s + r.total, 0) / mau) : '-', `ARPU · ${num(mau)} players`),
+        box('Per paying player', payers ? m(paid / payers) : '-', `ARPPU · ${num(payers)} payers`),
+        box('Ads per player today', today.t.players ? (adsOf(today.t) / today.t.players).toFixed(1) : '-', 'all types'),
+        box('Ad share of earnings', e30 ? `${Math.round(last30.reduce((s, r) => s + r.ads, 0) / e30 * 100)}%` : '-', 'last 30 days')),
+      h('p.faint', {}, 'ARPDAU: earnings per player who played that day. ARPU: per player this month. ARPPU: purchases per player who paid.'));
+  }
+
+  // ---------------------------------------------------------------- by country (all time): every player's ads, plus purchases
+  async function readGeo() {
+    let docs = [];
+    try { docs = (await fb.getDocs(fb.query(col('stats_players'), fb.limit(20000)))).docs.map(d => d.data()); } catch (e) { geoBox.replaceChildren(h('div.note.danger', {}, friendly(e))); return; }
+    if (!live()) return;
+    drawGeo(docs);
+    geoData = docs;
+  }
+  let geoData = null;
+  function drawGeo(docs = geoData) {
+    if (!docs) return;
+    const by = new Map();
+    for (const p of docs) {
+      const c = p.country || 'XX', g = by.get(c) || { c, players: 0, ads: 0, adE: 0, buys: 0, buyE: 0 };
+      g.players++; g.ads += adsOf(p); g.adE += adEarn(p, ecpm); by.set(c, g);
+    }
+    for (const r of buys) if (r.restored !== 'yes' && (r.currency || 'INR') === cur()) { const c = r.country || 'XX', g = by.get(c) || { c, players: 0, ads: 0, adE: 0, buys: 0, buyE: 0 }; g.buys++; g.buyE += Number(r.amount) || 0; by.set(c, g); }
+    const list = [...by.values()].map(g => ({ ...g, total: g.adE + g.buyE })).sort((a, b) => b.total - a.total);
+    const most = Math.max(1, ...list.map(g => g.total));
+    geoBox.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Earnings by country'), h('span.faint', {}, `all time · ${num(docs.length)} players`)),
+      list.length ? h('div.scroll', {}, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Country'), ['Players', 'Ads', 'Ad earnings', 'Purchases', 'Purchase earnings', 'Total', 'Per player'].map(x => h('th.n', {}, x)), h('th', {}, ''))),
+        h('tbody', {}, list.slice(0, 40).map(g => h('tr', {}, h('td', {}, `${flag(g.c)} ${countryName(g.c)}`), h('td.n.mono', {}, num(g.players)), h('td.n.mono', {}, num(g.ads)), h('td.n.mono', {}, m(g.adE)),
+          h('td.n.mono', {}, num(g.buys)), h('td.n.mono', {}, m(g.buyE)), h('td.n.mono', {}, h('b', {}, m(g.total))), h('td.n.mono', {}, g.players ? m(g.total / g.players) : '-'),
+          h('td', { style: 'width:22%;min-width:90px' }, h('div.track', {}, h('i', { style: `width:${Math.max(g.total / most * 100, 1)}%` })))))))) : empty('No data yet.'));
+  }
+
+  // ---------------------------------------------------------------- daily report (CSV)
+  async function reportRows(keys) {
+    const out = [];
+    for (const key of keys) {
+      const t = (days.find(d => d.key === key) || {}).t || await dayTotals(key, key === dayKey()).catch(() => ({ ...EMPTY_DAY }));
+      const b = buys.filter(r => String(r.day) === key && r.restored !== 'yes'), bs = buySum(b.filter(r => (r.currency || 'INR') === cur())), ae = adEarn(t, ecpm);
+      let d1 = '';
+      if (key < dayKey() && t.fresh) { const n = await count(fb.query(col(`stats_days/${nextDay(key)}/players`), fb.where('firstDay', '==', Number(key)))); if (n !== null) d1 = `${Math.round(n / t.fresh * 100)}%`; }
+      out.push([`${key.slice(0, 4)}-${key.slice(4, 6)}-${key.slice(6)}`, t.players, t.fresh, Math.max(0, t.players - t.fresh), (t.seconds / 3600).toFixed(1), t.players ? Math.round(t.seconds / t.players / 60) : 0, t.sessions, t.races,
+        t.rewarded, t.interstitial, t.banner, t.native, adsOf(t), ae.toFixed(2), b.length, b.filter(r => r.kind === 'pass').length, b.filter(r => r.kind === 'pearls').length, bs.toFixed(2), (ae + bs).toFixed(2), t.players ? ((ae + bs) / t.players).toFixed(2) : '0', d1]);
+    }
+    return [['Date', 'Players', 'New players', 'Returning players', 'Hours played', 'Avg minutes per player', 'Sessions', 'Races', 'Rewarded ads', 'Interstitial ads', 'Banner ads', 'Native ads', 'Ads total',
+      `Ad earnings est (${cur()})`, 'Purchases', 'Hippo Pass sold', 'Pearl packs sold', `Purchase earnings (${cur()})`, `Total earnings (${cur()})`, `Per player (${cur()})`, 'Day 1 retention'], ...out];
+  }
+  const nextDay = key => { const d = new Date(Date.UTC(+key.slice(0, 4), +key.slice(4, 6) - 1, +key.slice(6) + 1)); return `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, '0')}${String(d.getUTCDate()).padStart(2, '0')}`; };
+  function drawReport() {
+    const pick = h('input', { type: 'date', value: `${dayKey().slice(0, 4)}-${dayKey().slice(4, 6)}-${dayKey().slice(6)}`, max: `${dayKey().slice(0, 4)}-${dayKey().slice(4, 6)}-${dayKey().slice(6)}`, 'aria-label': 'Report day' });
+    reportBox.replaceChildren(h('h2', {}, 'Daily report'), h('p.faint', {}, 'Everything for a day in one CSV file: players, new and returning, time played, races, every ad type, estimated ad earnings, purchases, total, per player and Day 1 retention. Opens in Excel or Google Sheets.'),
+      h('label.f', {}, h('span', {}, 'Day'), pick),
+      h('div.row', {},
+        h('button.btn.go', { onclick: act(async () => { const key = pick.value.replace(/-/g, ''); if (!/^\d{8}$/.test(key)) return toast('Pick a day.', true); csv(await reportRows([key]), `hippo-report-${key}`); }) }, 'Download this day'),
+        h('button.btn', { onclick: act(async () => { csv(await reportRows(Array.from({ length: 30 }, (_, i) => dayKey(29 - i))), 'hippo-report-30-days'); }) }, 'Last 30 days')));
+  }
+
+  // ---------------------------------------------------------------- go: settings, days, purchases (live), all-time ads
+  try { const s = await fb.getDoc(ref('config', 'earnings')); if (s.exists()) ecpm = { ...ecpm, ...s.data() }; } catch (e) { console.warn(e); }
+  if (!live()) return;
+  drawSettings(); drawReport();
+  stops.push(fb.onSnapshot(fb.query(col('purchases'), fb.orderBy('at', 'desc'), fb.limit(5000)), snap => {
+    if (!live()) return; buysOk = true; buys = snap.docs.map(d => ({ ...d.data(), at: Number(d.data().at) || 0 })); drawAll(); drawGeo();
+  }, () => { buysOk = false; buys = []; drawAll(); }));
+  const keys = Array.from({ length: 31 }, (_, i) => dayKey(30 - i));
+  const got = await Promise.all(keys.map(k => dayTotals(k, k >= dayKey(1)).catch(() => ({ ...EMPTY_DAY }))));
+  days = keys.map((key, i) => ({ key, t: got[i] }));
+  [allAds, mau] = await Promise.all([totals('stats_players').catch(() => null), count(col(`stats_months/${dayKey().slice(0, 6)}/players`))]);
+  if (!live()) return;
+  drawAll(); readGeo();
+  // today keeps moving: the game reports every minute
+  const timer = setInterval(async () => {
+    if (!live()) return;
+    const t = await dayTotals(dayKey(), true).catch(() => null);
+    if (t && days.length && days[days.length - 1].key === dayKey()) { days[days.length - 1].t = t; drawAll(); }
+  }, 60000);
+  onLeave(() => clearInterval(timer));
+}
+
 // ------------------------------------------------------------------ the frame
 const NAV = [
   ['', [['dashboard', 'Dashboard', 'home'], ['live', 'Live Board', 'pulse'], ['analytics', 'Analytics', 'chart'], ['support', 'Help & Support', 'help']]],
   ['SEND', [['gift', 'Send Gift / Mail', 'gift'], ['notify', 'Notification', 'bell'], ['history', 'Sent Mail', 'mail']]],
   ['COMMUNITY', [['forms', 'Creator Forms', 'form'], ['creators', 'Creators', 'star'], ['partners', 'Partners', 'crown'], ['players', 'Players', 'users']]],
-  ['MONEY', [['purchases', 'Purchases', 'cart']]],
+  ['MONEY', [['earnings', 'Earnings', 'coin'], ['purchases', 'Purchases', 'cart']]],
   ['GAME', [['rivers', 'Rivers', 'river'], ['reports', 'Reports', 'flag'], ['settings', 'Game Settings', 'gear'], ['log', 'Activity Log', 'log']]],
 ];
-const PAGES = { dashboard, live: liveBoard, analytics, support, gift: v => composer(v, false), notify: v => composer(v, true), history, forms, creators: v => people(v, 'creators'), partners: v => people(v, 'partners'), players, rivers, reports, settings, log: activity, purchases };
+const PAGES = { dashboard, live: liveBoard, analytics, support, gift: v => composer(v, false), notify: v => composer(v, true), history, forms, creators: v => people(v, 'creators'), partners: v => people(v, 'partners'), players, rivers, reports, settings, log: activity, purchases, earnings };
 let view, side, pendingBadge, supportBadge, prefill = null, leaveWork = [];
 function go(page, data) { prefill = data || null; if (location.hash.slice(1) === page) route(); else location.hash = page; }
 function shell() {
