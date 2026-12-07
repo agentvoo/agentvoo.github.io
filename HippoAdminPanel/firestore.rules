@@ -106,11 +106,19 @@ service cloud.firestore {
       match /inbox/{item} {
         allow read: if id(uid);
         allow create, update: if id(uid) && small()
-          && request.resource.data.kind in ['friend', 'invite', 'accepted', 'removed', 'reply']
+          && request.resource.data.kind in ['friend', 'invite', 'accepted', 'removed', 'reply', 'snowball']
           && id(request.resource.data.from)
           && request.resource.data.get('name', '').size() <= 40;
         allow delete: if true;
       }
+    }
+
+    // HIPPO ICE AGE: the Snow Hippo that all players build. Ten shards (s0..s9) of one count of snowflakes; anyone reads them,
+    // a phone only adds to one, at most 300 at a time, and never takes away. Nothing else can be written there.
+    match /winter_hippo/{shard} {
+      allow get, list: if true;
+      allow create, update: if shard.matches('^s[0-9]$') && request.resource.data.keys().hasOnly(['flakes']) && grows('flakes', 300);
+      allow delete: if isAdmin();
     }
 
     // ADD FRIEND's list: a small public card per player, so people can find each other. Only the newest few can be read at once.
@@ -221,6 +229,17 @@ service cloud.firestore {
         && request.resource.data.message is string && request.resource.data.message.size() >= 5 && request.resource.data.message.size() <= 800
         && request.resource.data.get('name', '').size() <= 40 && request.resource.data.get('device', '').size() <= 60 && request.resource.data.get('os', '').size() <= 60;
       allow read, update, delete: if isAdmin();
+    }
+    // Purchases (HIPPO PASS, Pearl packs): the game writes one document per Google order, once; only the admin panel reads them.
+    match /purchases/{id} {
+      allow create: if id.matches('^[A-Za-z0-9._-]{4,100}$')
+        && request.resource.data.keys().hasOnly(['uid', 'name', 'kind', 'product', 'order', 'pearls', 'price', 'amount', 'currency', 'at', 'day', 'restored', 'country', 'version', 'level'])
+        && request.resource.data.uid is string && request.resource.data.uid.matches('^[1-9][0-9]{7}$')
+        && request.resource.data.kind in ['pass', 'pearls']
+        && request.resource.data.get('name', '').size() <= 40 && request.resource.data.get('product', '').size() <= 60
+        && request.resource.data.get('order', '').size() <= 100 && request.resource.data.get('price', '').size() <= 30;
+      allow read, delete: if isAdmin();
+      allow update: if false;
     }
     // Analytics: phones add to their own counters, a limited amount each time, and can't read anyone's; the admin panel reads them.
     function isId(x) { return x.matches('^[1-9][0-9]{7}$'); }

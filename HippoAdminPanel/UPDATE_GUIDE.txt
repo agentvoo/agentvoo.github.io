@@ -1,25 +1,33 @@
-HIPPO ADMIN PANEL - UPDATE v7 (minimal design)
-==============================================
+HIPPO ADMIN PANEL - UPDATE v8 (Purchases)
+=========================================
 
 WHAT IS NEW
-- New calm, minimal design: neutral greys with one soft gold accent. No loud colours.
-- Game versions fixed:
-  * "Game versions today" (Live Board and Analytics) now counts the version each player
-    runs RIGHT NOW. Before, it used the version from the player's first report of the day,
-    so anyone who updated later that day still showed the old version.
-  * The latest version is marked, and the Live Board shows how many players are still
-    on an older one.
-  * Player page: the version shows "latest" or "older (latest vX)", compared with the
-    "Latest version" you set in Game Settings. Keep that field up to date.
-- Player names correct everywhere (Analytics, Top players incl. Today, Live Board).
-- Everything in English.
+- New PURCHASES page (menu: MONEY > Purchases), live:
+  * Revenue today, last 7 days, last 30 days, all time, average purchase.
+  * Hippo Pass owners, Pearl purchases (and Pearls sold), paying players.
+  * Revenue chart for the last 30 days.
+  * Top buyers: who spent the most.
+  * Every purchase: when, player (name + ID), Hippo Pass or which Pearl pack, price,
+    country, game version, Google order ID. Tabs (All / Hippo Pass / Pearls), search,
+    Export CSV. Tap a row to open the player.
+  * Active players: today (DAU), last 7 days (WAU), this month (MAU), stickiness,
+    new and returning players today.
+  * Retention: Day 1 / Day 7 / Day 30 averages, and a table of the last 10 days
+    (D1, D3, D7, D14, D30).
+- Player page: that player's purchases.
 
-HOW TO UPDATE (GitHub Pages)
-1. Open your admin panel repository on GitHub.
-2. Upload these files from the "website" folder and replace the old ones:
-     index.html
-     style.css
-     js/app.js
-3. Commit. Wait 1-2 minutes, open the panel and press Cmd+Shift+R (Ctrl+Shift+R on Windows).
+IMPORTANT: 3 STEPS
+1. Publish the new firestore.rules (it adds the "purchases" collection; nothing else changed):
+     Firebase > Firestore > Rules > paste the whole firestore.rules from this zip > Publish
+   (or: firebase deploy --only firestore:rules --project fart2-d0d9f)
+   Never upload firestore.rules to GitHub.
+2. Upload to GitHub (replace): website/js/app.js  (index.html and style.css are unchanged)
+   Wait 1-2 minutes, open the panel, press Cmd+Shift+R.
+3. Purchases are reported by the NEW game update (AAB). Build it and publish it on Google Play.
+   - Every purchase made in the new version shows up instantly.
+   - Players who bought Hippo Pass earlier show up (marked RESTORED) when they open the new version.
+   - Pearl packs bought before the update cannot be recovered (Google does not list used-up
+     purchases). For those, Play Console > Order management has the full history.
 
-firestore.rules is NOT changed. Never upload firestore.rules to GitHub.
+Revenue shown is the price Google showed the player (before Google's fee and taxes).
+For the exact money you receive, Play Console > Financial reports is the official number.

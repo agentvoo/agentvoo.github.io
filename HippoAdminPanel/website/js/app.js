@@ -34,6 +34,7 @@ const ICONS = {
   mail: 'M3 5h18v14H3zM3 6l9 7 9-7',
   gear: 'M12 15a3 3 0 100-6 3 3 0 000 6zM19 12l2-1-2-4-2 1-2-1-1-3H10L9 7 7 8 5 7l-2 4 2 1v2l-2 1 2 4 2-1 2 1 1 3h4l1-3 2-1 2 1 2-4-2-1z',
   log: 'M12 7v5l3 3M12 22a10 10 0 110-20 10 10 0 010 20z',
+  cart: 'M3 4h2l2.5 11h11L21 8H7M10 20a1 1 0 100-2 1 1 0 000 2zM18 20a1 1 0 100-2 1 1 0 000 2z',
   chart: 'M4 20V10M10 20V4M16 20v-7M22 20H2', pulse: 'M2 12h4l3-8 4 16 3-8h6', help: 'M3 14v-2a9 9 0 0118 0v2M3 14a2 2 0 012-2h1v7H5a2 2 0 01-2-2zM21 14a2 2 0 00-2-2h-1v7h1a2 2 0 002-2zM18 19c0 2-2 3-5 3', menu: 'M3 6h18M3 12h18M3 18h18', copy: 'M9 9h12v12H9zM5 15H3V3h12v2', trash: 'M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14',
 };
 function icon(name) {
@@ -263,14 +264,148 @@ function notAdminScreen() {
     h('button.btn.ghost', { onclick: () => fb.signOut(auth) }, 'Use another account'))));
 }
 
+// ------------------------------------------------------------------ purchases, active players, retention
+// The game writes one purchases/{order} document per Google order (HIPPO PASS, Pearl packs), once, with the price Google
+// showed that phone. Live: a new purchase shows up the moment it lands. A pass bought before the game reported purchases
+// appears (marked RESTORED) when its owner next opens the updated game.
+const money = (amount, cur) => {
+  const n = Number(amount) || 0;
+  try { return new Intl.NumberFormat('en-IN', { style: 'currency', currency: cur || 'INR', maximumFractionDigits: n % 1 ? 2 : 0 }).format(n); } catch { return `${cur || ''} ${n.toLocaleString('en-IN')}`.trim(); }
+};
+const sumBy = (rows, cur) => rows.filter(r => (r.currency || 'INR') === cur).reduce((s, r) => s + (Number(r.amount) || 0), 0);
+async function purchases(v, live, onLeave) {
+  const stops = []; onLeave(() => stops.splice(0).forEach(s => { try { s(); } catch { /* gone */ } }));
+  const tiles = h('div.stats'), chartBox = h('div.card.stack', {}, loading()), buyersBox = h('div.card.stack', {}, loading()), listBox = h('div.card.stack', {}, loading());
+  const activeBox = h('div.card.stack', {}, loading()), retBox = h('div.card.stack', {}, loading());
+  v.replaceChildren(head('Purchases', 'Who bought HIPPO PASS and Pearls, for how much, and how many players stay. Live.', h('span.livepill', {}, h('i'), 'LIVE')),
+    tiles, h('div.two', { style: 'margin-bottom:16px' }, chartBox, buyersBox), listBox,
+    h('h2', { style: 'margin:28px 0 14px' }, 'Active players & retention'), h('div.two', {}, activeBox, retBox));
+
+  // ---------------------------------------------------------------- the purchases, live
+  let rows = [], tab = 'all', search = '';
+  const searchBox = h('input', { type: 'search', placeholder: 'Search name, ID or order', 'aria-label': 'Search purchases', oninput: e => { search = e.target.value.trim().toLowerCase(); drawList(); } });
+  const tabsEl = h('div.tabs', { style: 'margin:0' });
+  const listBody = h('div.scroll.tall');
+  listBox.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Every purchase'), h('div.row', {}, tabsEl, h('div', { style: 'width:min(240px,100%)' }, searchBox),
+    h('button.btn.small', { onclick: () => { if (!rows.length) return toast('No purchases yet.', true); csv([['Time', 'Player', 'ID', 'Item', 'Pearls', 'Price', 'Amount', 'Currency', 'Country', 'Version', 'Order', 'Restored'], ...shown().map(r => [whenText(Math.floor(r.at / 1000)), nameOf(r.uid, r.name), r.uid, itemName(r), r.pearls || '', r.price, r.amount, r.currency, countryName(r.country), r.version, r.order, r.restored])], 'hippo-purchases'); } }, 'Export CSV'))), listBody);
+  const itemName = r => r.kind === 'pass' ? 'HIPPO PASS' : `${num(r.pearls)} Pearls`;
+  const shown = () => rows.filter(r => (tab === 'all' || r.kind === tab) && (!search || `${nameOf(r.uid, r.name)} ${r.uid} ${r.order}`.toLowerCase().includes(search)));
+  function drawList() {
+    const counts = { all: rows.length, pass: rows.filter(r => r.kind === 'pass').length, pearls: rows.filter(r => r.kind === 'pearls').length };
+    tabsEl.replaceChildren(...[['all', 'All'], ['pass', 'Hippo Pass'], ['pearls', 'Pearls']].map(([k, l]) => h('button.tab', { class: tab === k ? 'on' : '', onclick: () => { tab = k; drawList(); } }, `${l} (${num(counts[k])})`)));
+    const list = shown();
+    listBody.replaceChildren(list.length ? h('table', {}, h('thead', {}, h('tr', {}, ['When', 'Player', 'Item', 'Price', 'Country', 'Version', 'Order'].map(x => h('th', {}, x)))),
+      h('tbody', {}, list.slice(0, 300).map(r => h('tr.link', { onclick: () => go('players', { id: r.uid }) },
+        h('td', {}, h('div', {}, whenText(Math.floor(r.at / 1000))), h('div.faint', {}, seenText(Math.floor(r.at / 1000)))),
+        h('td', {}, h('div.name', {}, nameOf(r.uid, r.name)), h('div.faint.mono', {}, showId(r.uid))),
+        h('td', {}, h('span.tag', { class: r.kind === 'pass' ? 'y' : 'b' }, itemName(r)), r.restored === 'yes' ? h('span.tag', { style: 'margin-left:6px', title: 'Bought before the game reported purchases' }, 'RESTORED') : null),
+        h('td.mono', {}, r.amount ? money(r.amount, r.currency) : (r.price || '-')),
+        h('td', {}, `${flag(r.country)} ${countryName(r.country)}`), h('td.mono', {}, r.version ? `v${r.version}` : '-'),
+        h('td.mono.faint', { style: 'max-width:180px;overflow:hidden;text-overflow:ellipsis' }, r.order || '-'))))) : empty(rows.length ? 'Nothing matches.' : 'No purchases yet. They appear here the moment a player buys.'));
+  }
+  function drawTotals() {
+    const curs = [...new Set(rows.map(r => r.currency || 'INR'))].sort((a, b) => rows.filter(r => (r.currency || 'INR') === b).length - rows.filter(r => (r.currency || 'INR') === a).length);
+    const cur = curs[0] || 'INR', nowMs = Date.now(), day = dayKey();
+    const fresh = rows.filter(r => r.restored !== 'yes');   // revenue counts purchases made since the game reports them
+    const inDays = n => fresh.filter(r => nowMs - r.at <= n * 86400000);
+    const today = fresh.filter(r => String(r.day) === day);
+    const payers = new Set(rows.map(r => r.uid)).size, passOwners = new Set(rows.filter(r => r.kind === 'pass').map(r => r.uid)).size;
+    const allSum = sumBy(fresh, cur);
+    const tile = (label, value, sub, c) => h('div.stat.flat', { style: `--c:${c}` }, h('b', {}, value), h('span', {}, label), sub ? h('small', {}, sub) : null);
+    const other = curs.slice(1).map(c => money(sumBy(fresh, c), c)).join(' + ');
+    tiles.replaceChildren(
+      tile('Revenue today', money(sumBy(today, cur), cur), `${num(today.length)} purchases`, 'var(--gold)'),
+      tile('Last 7 days', money(sumBy(inDays(7), cur), cur), `${num(inDays(7).length)} purchases`, 'var(--gold)'),
+      tile('Last 30 days', money(sumBy(inDays(30), cur), cur), `${num(inDays(30).length)} purchases`, 'var(--gold)'),
+      tile('All time', money(allSum, cur), other ? `+ ${other}` : `${num(fresh.length)} purchases`, 'var(--gold)'),
+      tile('Hippo Pass owners', num(passOwners), `${num(rows.filter(r => r.kind === 'pass' && r.restored !== 'yes').length)} bought since tracking`, 'var(--green)'),
+      tile('Pearl purchases', num(rows.filter(r => r.kind === 'pearls').length), `${num(rows.filter(r => r.kind === 'pearls').reduce((s, r) => s + (Number(r.pearls) || 0), 0))} Pearls sold`, 'var(--blue)'),
+      tile('Paying players', num(payers), payers ? `avg ${money(allSum / payers, cur)} each` : '', 'var(--pink)'),
+      tile('Avg purchase', fresh.length ? money(allSum / fresh.length, cur) : '-', 'per purchase', 'var(--purple)'));
+    // 30 days of revenue
+    const keys = Array.from({ length: 30 }, (_, i) => dayKey(29 - i));
+    const days = keys.map(key => { const d = fresh.filter(r => String(r.day) === key && (r.currency || 'INR') === cur); return { key, t: { amount: d.reduce((s, r) => s + (Number(r.amount) || 0), 0), n: d.length } }; });
+    chartBox.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Revenue, last 30 days'), h('span.faint', {}, `${cur} · today's bar is live`)),
+      dayChart(days, { name: 'Revenue', get: t => t.amount, text: x => money(x, cur), axis: x => money(Math.round(x), cur) }));
+    // the biggest spenders
+    const by = new Map();
+    for (const r of rows) { const b = by.get(r.uid) || { uid: r.uid, name: r.name, spent: 0, n: 0, pass: false, cur: r.currency || 'INR' }; if ((r.currency || 'INR') === cur && r.restored !== 'yes') b.spent += Number(r.amount) || 0; b.n++; b.pass = b.pass || r.kind === 'pass'; by.set(r.uid, b); }
+    const top = [...by.values()].sort((a, b) => b.spent - a.spent || b.n - a.n).slice(0, 12);
+    buyersBox.replaceChildren(h('h2', {}, 'Top buyers'), top.length ? h('div.list', {}, top.map((b, i) => h('button.item.linkrow', { onclick: () => go('players', { id: b.uid }) },
+      h('span.faint.mono', { style: 'width:22px' }, String(i + 1)), avatar(nameOf(b.uid, b.name)),
+      h('div.grow', {}, h('div.name', {}, nameOf(b.uid, b.name)), h('div.faint', {}, `${num(b.n)} purchase${b.n > 1 ? 's' : ''}${b.pass ? ' · HIPPO PASS' : ''}`)),
+      h('b.mono', {}, money(b.spent, cur))))) : empty('No buyers yet.'));
+  }
+  stops.push(fb.onSnapshot(fb.query(col('purchases'), fb.orderBy('at', 'desc'), fb.limit(2000)), snap => {
+    if (!live()) return;
+    rows = snap.docs.map(d => { const x = d.data(); learn(x.uid, x); return { id: d.id, ...x, at: Number(x.at) || 0 }; });
+    drawTotals(); drawList();
+  }, e => {
+    const msg = /permission/i.test(String(e && (e.code || e.message))) ? 'The new Firestore rules are not published yet. Publish firestore.rules from this update (see UPDATE_GUIDE.txt), then refresh.' : friendly(e);
+    [chartBox, buyersBox, listBox].forEach(b => b.replaceChildren(h('div.note.warn', {}, msg)));
+    tiles.replaceChildren();
+  }));
+  onLeave(onNames(() => { if (live()) { drawTotals(); drawList(); } }));
+
+  // ---------------------------------------------------------------- active players: today, 7 days, this month
+  async function readActive() {
+    const ids = async key => { try { return (await fb.getDocs(col(`stats_days/${key}/players`))).docs.map(d => d.id); } catch (e) { console.warn(e); return []; } };
+    const week = await Promise.all(Array.from({ length: 7 }, (_, i) => ids(dayKey(i))));
+    const dau = week[0].length, wau = new Set(week.flat()).size, mau = await count(col(`stats_months/${dayKey().slice(0, 6)}/players`));
+    const t = await dayTotals(dayKey(), true), y = await dayTotals(dayKey(1), true).catch(() => null);
+    if (!live()) return;
+    const stick = mau ? Math.round(dau / mau * 100) : 0;
+    const box = (label, value, sub) => h('div.mini-stat', {}, h('b', {}, value), h('span', {}, label), sub ? h('small', {}, sub) : null);
+    activeBox.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Active players'), h('button.btn.small.ghost', { onclick: () => { activeBox.replaceChildren(loading()); readActive(); } }, 'Refresh')),
+      h('div.fields', { style: 'grid-template-columns:repeat(auto-fit,minmax(140px,1fr))' },
+        box('Today (DAU)', num(dau), y ? `yesterday ${num(y.players)}` : ''),
+        box('Last 7 days (WAU)', num(wau), 'different players'),
+        box('This month (MAU)', num(mau), 'since the 1st'),
+        box('Stickiness', `${stick}%`, 'DAU ÷ MAU'),
+        box('New today', num(t.fresh), dau ? `${Math.round(t.fresh / dau * 100)}% of today` : ''),
+        box('Returning today', num(Math.max(0, dau - t.fresh)), 'played before')),
+      h('p.faint', {}, 'Active = opened the game and played. Days run on India time, like in the game.'));
+  }
+
+  // ---------------------------------------------------------------- retention: of the new players each day, how many came back
+  async function readRetention() {
+    const marks = [1, 3, 7, 14, 30];
+    const cohorts = Array.from({ length: 10 }, (_, i) => dayKey(i + 1));   // the last ten finished days
+    const rowsR = await Promise.all(cohorts.map(async key => {
+      const base = await dayTotals(key, key >= dayKey(1)).catch(() => null), fresh = base ? base.fresh : 0;
+      const back = await Promise.all(marks.map(async m => {
+        const ageDays = cohorts.indexOf(key) + 1;
+        if (m > ageDays - 1 + 1 || !fresh) return null;   // that day hasn't come yet for this cohort
+        const later = dayKey(ageDays - m);
+        const n = await count(fb.query(col(`stats_days/${later}/players`), fb.where('firstDay', '==', Number(key))));
+        return n === null ? null : Math.round(n / fresh * 100);
+      }));
+      return { key, fresh, back };
+    }));
+    if (!live()) return;
+    const avg = marks.map((_, j) => { const xs = rowsR.map(r => r.back[j]).filter(x => x !== null && x !== undefined); return xs.length ? Math.round(xs.reduce((s, x) => s + x, 0) / xs.length) : null; });
+    const cell = p => p === null || p === undefined ? h('td.n.faint', {}, '-') : h('td.n.mono', { style: `background:rgba(214,180,122,${Math.min(0.35, p / 100 * 0.6)})` }, `${p}%`);
+    retBox.replaceChildren(h('div.row.between', {}, h('h2', {}, 'Retention'), h('button.btn.small.ghost', { onclick: () => { retBox.replaceChildren(loading()); readRetention(); } }, 'Refresh')),
+      h('div.fields', { style: 'grid-template-columns:repeat(3,minmax(0,1fr))' },
+        h('div.mini-stat', {}, h('b', {}, avg[0] === null ? '-' : `${avg[0]}%`), h('span', {}, 'Day 1'), h('small', {}, 'came back next day')),
+        h('div.mini-stat', {}, h('b', {}, avg[2] === null ? '-' : `${avg[2]}%`), h('span', {}, 'Day 7'), h('small', {}, 'came back after a week')),
+        h('div.mini-stat', {}, h('b', {}, avg[4] === null ? '-' : `${avg[4]}%`), h('span', {}, 'Day 30'), h('small', {}, 'came back after a month'))),
+      h('div.scroll', {}, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'New on'), h('th.n', {}, 'New'), marks.map(m => h('th.n', {}, `D${m}`)))),
+        h('tbody', {}, rowsR.map(r => h('tr', {}, h('td', {}, dayLabel(r.key)), h('td.n.mono', {}, num(r.fresh)), r.back.map(cell)))))),
+      h('p.faint', {}, 'Each row: the players who first played that day, and the share of them who played again 1, 3, 7, 14 and 30 days later. Averages above use every row that has the day.'));
+  }
+  readActive(); readRetention();
+}
+
 // ------------------------------------------------------------------ the frame
 const NAV = [
   ['', [['dashboard', 'Dashboard', 'home'], ['live', 'Live Board', 'pulse'], ['analytics', 'Analytics', 'chart'], ['support', 'Help & Support', 'help']]],
   ['SEND', [['gift', 'Send Gift / Mail', 'gift'], ['notify', 'Notification', 'bell'], ['history', 'Sent Mail', 'mail']]],
   ['COMMUNITY', [['forms', 'Creator Forms', 'form'], ['creators', 'Creators', 'star'], ['partners', 'Partners', 'crown'], ['players', 'Players', 'users']]],
+  ['MONEY', [['purchases', 'Purchases', 'cart']]],
   ['GAME', [['rivers', 'Rivers', 'river'], ['reports', 'Reports', 'flag'], ['settings', 'Game Settings', 'gear'], ['log', 'Activity Log', 'log']]],
 ];
-const PAGES = { dashboard, live: liveBoard, analytics, support, gift: v => composer(v, false), notify: v => composer(v, true), history, forms, creators: v => people(v, 'creators'), partners: v => people(v, 'partners'), players, rivers, reports, settings, log: activity };
+const PAGES = { dashboard, live: liveBoard, analytics, support, gift: v => composer(v, false), notify: v => composer(v, true), history, forms, creators: v => people(v, 'creators'), partners: v => people(v, 'partners'), players, rivers, reports, settings, log: activity, purchases };
 let view, side, pendingBadge, supportBadge, prefill = null, leaveWork = [];
 function go(page, data) { prefill = data || null; if (location.hash.slice(1) === page) route(); else location.hash = page; }
 function shell() {
@@ -556,7 +691,13 @@ async function players(v, live, onLeave) {
     const again = () => open(u);
     const stat = (k, val) => h('div', {}, h('div.faint', {}, k), h('div.name', {}, val));
     // live: the heartbeat (level, last seen, home or racing) and the game's stats report, as they change
-    const liveFields = h('div.fields'), statsBox = h('div.fields');
+    const liveFields = h('div.fields'), statsBox = h('div.fields'), buysBox = h('div.stack', { style: 'gap:6px' });
+    stopView.push(fb.onSnapshot(fb.query(col('purchases'), fb.where('uid', '==', u.id)), snap => {
+      if (!live()) return;
+      const list = snap.docs.map(d => d.data()).sort((a, b) => Number(b.at) - Number(a.at));
+      buysBox.replaceChildren(h('div.faint', {}, 'Purchases'), list.length ? h('div.chips', {}, list.map(r => h('span.tag', { class: r.kind === 'pass' ? 'y' : 'b', title: r.order || '' },
+        `${r.kind === 'pass' ? 'HIPPO PASS' : `${num(r.pearls)} Pearls`} · ${r.amount ? money(r.amount, r.currency) : r.price || ''} · ${whenText(Math.floor(Number(r.at) / 1000))}`))) : h('div.name', {}, 'None yet'));
+    }, () => buysBox.replaceChildren()));
     const drawLiveFields = () => { if (!live()) return; const on = onlineNow(u); liveFields.replaceChildren(stat('Level', u.level || '-'), stat('Rank Points', Number(u.rp) >= 0 ? u.rp : 'Not ranked'), stat('Last seen', on ? 'online now' : seenText(u.seen)), stat('Now', !on ? 'Offline' : u.state === 'race' ? `Racing ${u.river || ''}` : 'Home')); };
     drawLiveFields();
     stopView.push(fb.onSnapshot(ref('users', u.id), snap => { if (snap.exists()) { Object.assign(u, snap.data()); drawLiveFields(); } }, console.warn));
@@ -573,7 +714,7 @@ async function players(v, live, onLeave) {
     const tick = setInterval(drawLiveFields, 5000); stopView.push(() => clearInterval(tick));
     out.replaceChildren(h('div.card.stack', {},
       h('div.row', {}, avatar(u.name, image), h('div.grow', {}, h('h2', {}, nameOf(u.id, u.name)), h('div.faint.mono', {}, `ID ${showId(u.id)}`)), isC ? h('span.tag.p', {}, 'Creator') : null, isP ? h('span.tag.y', {}, 'Partner') : null, banned ? h('span.tag.r', {}, 'Photo banned') : null),
-      liveFields, statsBox,
+      liveFields, statsBox, buysBox,
       h('div.row', {},
         h('button.btn.gold', { onclick: () => go('gift', { id: u.id }) }, icon('gift'), 'Send gift'),
         h(`button.btn.${isC ? 'bad' : 'go'}`, { onclick: act(async () => { if (!await ask({ title: isC ? 'Remove Creator?' : 'Make Creator?', body: u.name || showId(u.id), danger: isC })) return; await (isC ? revoke : grant)('creators', u.id); toast('Done'); await again(); }) }, isC ? 'Remove Creator' : 'Make Creator'),
@@ -772,10 +913,10 @@ function seenText(sec) {
   if (s < 86400) return `${Math.floor(s / 3600)} h ago`; return `${Math.floor(s / 86400)} days ago`;
 }
 const chunks = (list, n) => Array.from({ length: Math.ceil(list.length / n) }, (_, i) => list.slice(i * n, i * n + n));
-function csv(rows) {
+function csv(rows, name = 'hippo-top-players') {
   const cell = x => { const s = String(x ?? ''); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
   const blob = new Blob([rows.map(r => r.map(cell).join(',')).join('\n')], { type: 'text/csv' });
-  const a = h('a', { href: URL.createObjectURL(blob), download: `hippo-top-players-${dayKey()}.csv` }); document.body.append(a); a.click(); a.remove();
+  const a = h('a', { href: URL.createObjectURL(blob), download: `${name}-${dayKey()}.csv` }); document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
 
