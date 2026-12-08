@@ -1,3 +1,17 @@
+HIPPO ADMIN PANEL - UPDATE v12.2 (fix)
+======================================
+- Analytics: "Cannot read properties of null (reading 'today')" fixed. It happened when
+  Firebase did not answer a count in time (or refused it), and the page gave up.
+  Now every number has a fallback and the page always opens.
+- Tested every page 4 ways: normal, Firebase slow, Firebase refusing counts, and Firebase
+  daily limit reached. No errors on any page.
+- NEW: if the Firebase free daily limit (Spark plan) is reached, a calm banner at the top
+  says so (instead of errors). It loads again after the reset, about 1:30 PM India time.
+  Blaze plan removes this limit.
+- To update: upload website/js/app.js AND website/style.css to GitHub, then Cmd+Shift+R.
+  Rules unchanged.
+
+------------------------------------------------------------------
 HIPPO ADMIN PANEL - UPDATE v12.1 (fix)
 ======================================
 - Earnings > Earnings by country showed 0: fixed. Up to 10,000 players it now adds up every

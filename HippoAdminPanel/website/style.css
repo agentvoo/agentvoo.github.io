@@ -301,3 +301,7 @@ th.sorted{color:var(--ink)}
 .goaldone{animation:glowgoal 1.6s ease-in-out infinite}
 @keyframes glowgoal{50%{box-shadow:0 0 14px rgba(214,180,122,.55)}}
 button.mini-stat:hover{border-color:var(--line2)}
+
+/* Firebase daily limit banner */
+.quota{position:sticky;top:0;z-index:50;display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 16px;background:#2a2113;border-bottom:1px solid rgba(214,180,122,.45);color:#f3e2bf;font-size:14px}
+.quota .btn{margin-left:auto}

@@ -73,8 +73,23 @@ function toast(text, bad) {
   document.getElementById('toasts').append(t);
   setTimeout(() => t.remove(), bad ? 7000 : 3800);
 }
+/** Firebase's free daily limit (Spark plan): one calm banner instead of errors everywhere. It goes away by itself. */
+let quotaShown = false;
+function quotaHit(e) {
+  const c = String(e && (e.code || e.message) || '');
+  if (!/resource-exhausted|quota/i.test(c)) return false;
+  if (!quotaShown) {
+    quotaShown = true;
+    const bar = h('div.quota', {}, h('b', {}, 'Firebase daily free limit reached. '), 'Some numbers cannot load until it resets (about 1:30 PM India time), or switch Firebase to the Blaze plan. Nothing is broken; the game keeps its data.',
+      h('button.btn.small.ghost', { onclick: () => { bar.remove(); quotaShown = false; } }, 'OK'));
+    document.body.prepend(bar);
+  }
+  return true;
+}
+window.addEventListener('unhandledrejection', ev => { quotaHit(ev.reason); console.warn('unhandled', ev.reason); ev.preventDefault(); });
 function friendly(e) {
   const c = e && e.code || '';
+  if (quotaHit(e)) return 'Firebase daily free limit reached: this loads again after the reset (about 1:30 PM India time).';
   if (c.includes('permission-denied')) return 'Permission denied. Are the firestore.rules deployed? (Setup guide, step 4)';
   if (c.includes('unavailable') || c.includes('network')) return 'Could not reach Firebase. Check the internet and try again.';
   if (c.includes('popup-closed') || c.includes('cancelled-popup')) return 'The sign-in window was closed.';
@@ -212,7 +227,7 @@ function nameChanged() { if (!nameSoon) nameSoon = setTimeout(() => { nameSoon =
 /** Calls fn whenever new names arrive; returns the stop. */
 const onNames = fn => { nameSubs.add(fn); return () => nameSubs.delete(fn); };
 const docs = async q => (await fb.getDocs(q)).docs.map(d => ({ id: d.id, ...d.data() }));
-const count = async q => { try { return (await fb.getCountFromServer(q)).data().count; } catch (e) { console.warn(e); return null; } };
+const count = async q => { try { return (await fb.getCountFromServer(q)).data().count; } catch (e) { quotaHit(e); console.warn(e); return null; } };
 async function logDo(action, detail) {
   try { await fb.addDoc(col('admin_log'), { action, detail: String(detail).slice(0, 300), by: me.email || me.uid, at: fb.serverTimestamp() }); } catch (e) { console.warn('log', e); }
 }
@@ -376,7 +391,8 @@ async function purchases(v, live, onLeave) {
   onLeave(onNames(() => { if (live()) { drawTotals(); drawList(); } }));
 
   // ---------------------------------------------------------------- active players: today, 7 days, this month
-  async function readActive() {
+  async function readActive() { try { await readActiveNow(); } catch (e) { console.warn(e); if (live()) activeBox.replaceChildren(h('h2', {}, 'Active players'), h('p.faint', {}, friendly(e))); } }
+  async function readActiveNow() {
     // counted on the server (a read per 1,000 players): today's players, everyone who reported in the last 7 days, this month
     const [dau, wau, mau] = await Promise.all([count(col(`stats_days/${dayKey()}/players`)), count(fb.query(col('stats_players'), fb.where('lastAt', '>=', nowSec() - 7 * 86400))), count(col(`stats_months/${dayKey().slice(0, 6)}/players`))]);
     const t = await dayTotals(dayKey(), true), y = await dayTotals(dayKey(1), true).catch(() => null);
@@ -1603,15 +1619,27 @@ const EMPTY_DAY = { players: 0, seconds: 0, sessions: 0, races: 0, fresh: 0, rew
 // One measure per query: several sums in one query would need a custom Firestore index for every combination.
 const SUMS = { seconds: 'seconds', sessions: 'sessions', races: 'races', fresh: 'new', rewarded: 'rewarded', interstitial: 'interstitial', banner: 'banner', native: 'native' };
 async function totals(path) {
-  const c = col(path), players = (await fb.getCountFromServer(c)).data().count;
-  if (!players) return { ...EMPTY_DAY };   // nobody that day: one read instead of nine
-  const got = await Promise.all(Object.entries(SUMS).map(async ([key, field]) => [key, (await fb.getAggregateFromServer(c, { v: fb.sum(field) })).data().v || 0]));
-  return { ...EMPTY_DAY, players, ...Object.fromEntries(got) };
+  const c = col(path);
+  try {
+    const players = (await fb.getCountFromServer(c)).data().count;
+    if (!players) return { ...EMPTY_DAY };   // nobody that day: one read instead of nine
+    const got = await Promise.all(Object.entries(SUMS).map(async ([key, field]) => [key, (await fb.getAggregateFromServer(c, { v: fb.sum(field) })).data().v || 0]));
+    return { ...EMPTY_DAY, players, ...Object.fromEntries(got) };
+  } catch (e) {
+    if (quotaHit(e)) throw e;
+    console.warn('sums, adding up instead', e);   // the server could not count: add up the players (at most 10,000)
+    const snap = await fb.getDocs(fb.query(c, fb.limit(10000)));
+    const t = { ...EMPTY_DAY, players: snap.size };
+    snap.docs.forEach(d => { const x = d.data(); for (const [key, field] of Object.entries(SUMS)) t[key] += Number(x[field]) || 0; });
+    return t;
+  }
 }
 async function dayTotals(key, today) {
   const cacheKey = `hippoAdmin.day.${key}`;
   if (!today) { try { const c = JSON.parse(localStorage.getItem(cacheKey) || 'null'); if (c) return c; } catch { /* read it again */ } }
-  const t = await totals(`stats_days/${key}/players`);
+  let t;
+  try { t = await totals(`stats_days/${key}/players`); }
+  catch (e) { console.warn('day', key, e); return { ...EMPTY_DAY, failed: true }; }   // shown as 0 for now, never remembered
   if (key < dayKey(1)) { try { localStorage.setItem(cacheKey, JSON.stringify(t)); } catch { /* full */ } }
   return t;
 }
@@ -1810,13 +1838,18 @@ async function analytics(v, live, onLeave) {
   tiles.replaceChildren(liveTile.el, ...Object.values(T).map(t => t.el));
   let days = [], held = null, totalsBusy = false, totalsAgain = false, lastTotals = 0, todayShown = 0, allShown = 0;
   const setTile = (t, text, sub) => { if (t.b.textContent !== text && t.b.textContent !== '-') { t.el.classList.remove('flash'); void t.el.offsetWidth; t.el.classList.add('flash'); } t.b.textContent = text; t.small.textContent = sub || ''; };
-  async function readTotals() {
-    if (totalsBusy) { totalsAgain = true; return; }
+  let totalsP = null;
+  function readTotals() {
+    if (totalsBusy) { totalsAgain = true; return totalsP || Promise.resolve(); }
+    return (totalsP = readTotalsNow());
+  }
+  async function readTotalsNow() {
     totalsBusy = true; lastTotals = Date.now();
     try {
       if (!held) await atMost(play.ready, 6000);   // the first sums wait for who is playing, so the hours start from the right place
-      const [today, all, month, users] = await Promise.all([dayTotals(dayKey(), true), totals('stats_players'), count(col(`stats_months/${dayKey().slice(0, 6)}/players`)), count(col('users'))]);
-      if (presenceCapped) serverLive = await count(fb.query(col('users'), fb.where('seen', '>=', String(nowSec() - LIVE_SECONDS))));
+      const [today, all, month, users] = await Promise.all([dayTotals(dayKey(), true), totals('stats_players').catch(e => { console.warn(e); return held ? held.all : { ...EMPTY_DAY }; }),
+        count(col(`stats_months/${dayKey().slice(0, 6)}/players`)).then(n => n ?? (held ? held.month : 0)), count(col('users')).then(n => n ?? (held ? held.users : 0))]);
+      if (presenceCapped) serverLive = (await count(fb.query(col('users'), fb.where('seen', '>=', String(nowSec() - LIVE_SECONDS))))) ?? serverLive;
       if (!live()) return;
       play.synced();
       held = { today, all, month, users }; tickPlay();
@@ -2032,7 +2065,7 @@ async function analytics(v, live, onLeave) {
   const keys = Array.from({ length: 31 }, (_, i) => dayKey(30 - i));   // a whole month, whatever the date; finished days come from this browser's cache
   await readTotals();
   if (!live()) return;
-  const past = await Promise.all(keys.map(k => k === dayKey() ? held.today : dayTotals(k, k >= dayKey(1)).catch(() => ({ ...EMPTY_DAY }))));
+  const past = await Promise.all(keys.map(k => k === dayKey() && held ? held.today : dayTotals(k, k >= dayKey(1))));
   if (!live()) return;
   days = keys.map((key, i) => ({ key, t: past[i] }));
   drawTotals(); readHealth();
