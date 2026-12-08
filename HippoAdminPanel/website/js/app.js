@@ -1156,6 +1156,16 @@ async function refreshBadge() {
   if (supportBadge) { supportBadge.hidden = !s; supportBadge.textContent = s || ''; }
 }
 let routeToken = 0;
+// A hidden tab stops its listeners after 2 minutes (nothing is read in the background) and starts again when shown.
+let hiddenTimer = null, sleeping = false;
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    hiddenTimer = setTimeout(() => { if (!view || !view.isConnected) return; sleeping = true; leaveWork.splice(0).forEach(stop => { try { stop(); } catch (e) { console.warn(e); } }); routeToken++; view.replaceChildren(h('div.card', {}, h('p.faint', {}, 'Paused while this tab was hidden. Loading again...'))); }, 120000);
+  } else {
+    clearTimeout(hiddenTimer);
+    if (sleeping) { sleeping = false; route(); }
+  }
+});
 async function route() {
   const page = PAGES[location.hash.slice(1)] ? location.hash.slice(1) : 'dashboard';
   document.querySelectorAll('.navbtn').forEach(b => b.classList.toggle('on', b.dataset.page === page));
@@ -1181,7 +1191,7 @@ async function dashboard(v, live, onLeave) {
     const nowS = Math.floor(Date.now() / 1000);
     const [pending, creators, partners, players_, rivers_, mails, rr, pr, onlineNow, openSupport] = await Promise.all([
       count(fb.query(col('wow_apply'), fb.where('status', '==', 'pending'))), count(col('wow_creators')), count(col('partners')), count(col('users')),
-      count(col('wow_rivers')), count(col('mail')), count(col('wow_reports')), count(col('photo_reports')), count(fb.query(col('users'), fb.where('seen', '>=', String(nowS - 100)))), count(fb.query(col('support'), fb.where('status', '==', 'open')))]);
+      count(col('wow_rivers')), count(col('mail')), count(col('wow_reports')), count(col('photo_reports')), count(fb.query(col('users'), fb.where('seen', '>=', String(nowS - LIVE_SECONDS)))), count(fb.query(col('support'), fb.where('status', '==', 'open')))]);
     if (!live()) return;
     stats.replaceChildren(stat(onlineNow, 'Online now', 'analytics', 'var(--green)'), stat(pending, 'Forms waiting', 'forms', 'var(--gold)', pending > 0), stat(openSupport, 'Support waiting', 'support', 'var(--blue)', openSupport > 0), stat(players_, 'Players', 'players', 'var(--blue)'), stat(creators, 'Creators', 'creators', 'var(--pink)'), stat(partners, 'Partners', 'partners', 'var(--gold)'),
       stat(rivers_, 'Creator rivers', 'rivers', '#a8a29e'), stat(mails, 'Mails sent', 'history', 'var(--green)'), stat((rr || 0) + (pr || 0), 'Reports', 'reports', 'var(--red)', (rr || 0) + (pr || 0) > 0));
@@ -1211,7 +1221,7 @@ async function dashboard(v, live, onLeave) {
   })().catch(e => { console.warn(e); fameBox.replaceChildren(h('h2', {}, 'Hall of Fame'), h('p.faint', {}, 'Could not load right now.')); });
   const healthTimer = setInterval(() => { if (live() && !document.hidden) drawHealth(healthBox, live).catch(console.warn); }, 300000);
   await counts();
-  const timer = setInterval(() => { if (live() && !document.hidden) counts().catch(console.warn); }, 30000);
+  const timer = setInterval(() => { if (live() && !document.hidden) counts().catch(console.warn); }, 120000);
   onLeave(() => { clearInterval(timer); clearInterval(healthTimer); stops.forEach(s => s()); });
 }
 
@@ -1419,7 +1429,7 @@ async function players(v, live, onLeave) {
     const rows = await docs(fb.query(col('users'), fb.orderBy('name'), fb.startAt(text), fb.endAt(`${text}`), fb.limit(30)));
     out.replaceChildren(h('div.card', {}, rows.length ? listOf(rows) : empty('Nobody found with this name. Names must match capital and small letters exactly.')));
   });
-  const onlineNow = u => u.state !== 'off' && Math.floor(Date.now() / 1000) - Number(u.seen || 0) <= 100;
+  const onlineNow = u => u.state !== 'off' && Math.floor(Date.now() / 1000) - Number(u.seen || 0) <= LIVE_SECONDS;
   const listOf = rows => h('div.list', {}, rows.map(u => h('div.item', {}, h('span.dot', { class: onlineNow(u) ? 'on' : '' }), avatar(u.name), h('div.grow', {}, h('div.name', {}, nameOf(u.id, u.name)), h('div.faint.mono', {}, showId(u.id))), h('span.tag', {}, `Lv ${u.level || '-'}`), onlineNow(u) ? h('span.tag.g', {}, u.state === 'race' ? 'racing' : 'online') : h('span.faint', {}, seenText(u.seen)), h('button.btn.small', { onclick: act(() => open(u)) }, 'Open'))));
   async function showRecent() {
     stopAll();
@@ -1670,7 +1680,7 @@ function dayChart(days, metric) {
 // asking again on a timer. Every listener reads a bounded number of documents and the big totals are counted and summed on
 // the server, so the page costs the same with a hundred players or a million.
 const nowSec = () => Math.floor(Date.now() / 1000);
-const LIVE_SECONDS = 100;      // the game beats every 40 s: two missed beats and the player has gone
+const LIVE_SECONDS = 200;      // the game beats every 90 s: two missed beats and the player has gone
 const PRESENCE_CAP = 1000;     // players the live list holds; past this the live number is counted on the server
 const TOP_SIZES = [25, 50, 100];
 function seenText(sec) {
@@ -1861,7 +1871,7 @@ async function analytics(v, live, onLeave) {
   let totalsSoon = null;
   function totalsChanged() {
     if (totalsSoon) return;
-    totalsSoon = setTimeout(() => { totalsSoon = null; if (live()) readTotals(); }, Math.max(1500, 10000 - (Date.now() - lastTotals)));
+    totalsSoon = setTimeout(() => { totalsSoon = null; if (live()) readTotals(); }, Math.max(1500, 60000 - (Date.now() - lastTotals)));
   }
   onLeave(() => clearTimeout(totalsSoon));
   function drawTotals() {
@@ -2200,7 +2210,7 @@ async function liveBoard(v, live, onLeave) {
   let stopPresence = null;
   const watchPresence = () => {
     if (stopPresence) stopPresence();
-    stopPresence = listen(fb.query(col('users'), fb.where('seen', '>=', String(nowSec() - 180)), fb.orderBy('seen', 'desc'), fb.limit(PRESENCE_CAP)), snap => {
+    stopPresence = listen(fb.query(col('users'), fb.where('seen', '>=', String(nowSec() - 300)), fb.orderBy('seen', 'desc'), fb.limit(PRESENCE_CAP)), snap => {
       online.clear(); snap.docs.forEach(d => { online.set(d.id, { id: d.id, ...d.data() }); learn(d.id, d.data()); });
       if (!presenceReady) { presenceReady = true; sample(); }
       play.presenceIn(); drawPresence();
@@ -2243,7 +2253,8 @@ async function liveBoard(v, live, onLeave) {
   // The online line: this board's own 5-second samples where it has them, the game's minute counts for the rest (purple).
   function onlinePoints() {
     const start = Date.now() - windowMin * 60000, mine = series.filter(p => p.t >= start), covered = new Set(mine.map(p => Math.floor(p.t / 60000) * 60000));
-    const past = [...server].filter(([t]) => t >= start && t < Date.now() - 60000 && !covered.has(t)).map(([t, k]) => ({ t: t + 30000, a: 0, b: 0, c: k.players }));
+    const avg5 = t => { let s = 0; for (let i = 0; i < 5; i++) { const k = server.get(t - i * 60000); if (k) s += k.players; } return Math.round(s / 5); };   // phones report every 5 minutes
+    const past = [...server].filter(([t]) => t >= start && t < Date.now() - 60000 && !covered.has(t)).map(([t]) => ({ t: t + 30000, a: 0, b: 0, c: avg5(t) }));
     return [...past, ...mine].sort((a, b) => a.t - b.t);
   }
   const windowTabs = () => h('div.tabs', { style: 'margin:0' }, [[30, '30 min'], [120, '2 hours']].map(([m, l]) => h('button.tab', { class: windowMin === m ? 'on' : '', onclick: () => { windowMin = m; remember(); drawPresence(); drawMinutes(); } }, l)));
@@ -2301,7 +2312,7 @@ async function liveBoard(v, live, onLeave) {
       ads.body.replaceChildren(donut([{ label: 'Rewarded', value: t.rewarded, color: '#e7e5e4' }, { label: 'Interstitial', value: t.interstitial, color: '#d6b47a' }, { label: 'Banner', value: t.banner, color: '#8b8b93' }, { label: 'Native', value: t.native, color: '#5c5c64' }], num(adsOf(t)), 'ads today'));
     } catch (e) { console.warn(e); } finally { busy = false; if (again) { again = false; setTimeout(readTotals, 3000); } }
   }
-  const totalsChanged = () => { if (!soon) soon = setTimeout(() => { soon = null; if (live()) readTotals(); }, Math.max(1500, 8000 - (Date.now() - lastRead))); };
+  const totalsChanged = () => { if (!soon) soon = setTimeout(() => { soon = null; if (live()) readTotals(); }, Math.max(1500, 60000 - (Date.now() - lastRead))); };
   onLeave(() => clearTimeout(soon));
   const vsYesterday = (key, now) => {
     const c = C[key];

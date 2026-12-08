@@ -297,7 +297,7 @@ service cloud.firestore {
       allow delete: if false;
       allow create, update: if key.matches('^20[0-9]{10}_[0-9]$')
         && request.resource.data.keys().hasOnly(['players', 'seconds', 'races', 'ads'])
-        && grows('players', 1) && grows('seconds', 3600) && grows('races', 100) && grows('ads', 800);
+        && grows('players', 5) && grows('seconds', 3600) && grows('races', 100) && grows('ads', 800);   // players: minutes played since the last report (reports every 5 min)
     }
     match /stats_months/{month} {
       match /players/{uid} {

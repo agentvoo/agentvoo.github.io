@@ -1,3 +1,28 @@
+HIPPO ADMIN PANEL - UPDATE v13 (lighter on Firebase)
+====================================================
+Goal: stay inside Firebase's free daily limit much longer.
+
+PANEL (this zip)
+- A tab you leave hidden stops reading after 2 minutes and starts again when you look at it.
+- Analytics / Live Board totals refresh every 60 s (live lists of players still move at once).
+- Dashboard counts refresh every 2 minutes.
+- "Online" now means seen in the last 200 seconds (the game's new heartbeat is 90 s).
+- Live Board: the game's minute line is smoothed over 5 minutes.
+
+GAME (already changed in Unity, goes out with your next AAB)
+- Stats sent every 5 minutes (and when the game is closed), not every minute.
+- Online heartbeat every 90 s (was 40 s). Friend inbox checked every 20 s at home
+  (every 5 s while FRIENDS is open), friends' status every 90 s, cloud save every 2 min,
+  Snow Hippo count every 20 s.
+- Together: about 3-5x fewer reads and writes per player.
+
+STEPS (in this order)
+1. RULES CHANGED (one small line): Firebase > Firestore > Rules > paste the whole new
+   firestore.rules > Publish. Never upload firestore.rules to GitHub.
+2. Upload website/js/app.js to GitHub, then Cmd+Shift+R.
+3. Unity: Raft Party > Build Play Store AAB, upload it to Play Console.
+
+------------------------------------------------------------------
 HIPPO ADMIN PANEL - UPDATE v12.2 (fix)
 ======================================
 - Analytics: "Cannot read properties of null (reading 'today')" fixed. It happened when
